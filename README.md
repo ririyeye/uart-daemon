@@ -37,6 +37,8 @@ cargo build --release --locked
 
 默认监听 `127.0.0.1:48710`，浏览器打开 <http://127.0.0.1:48710/>。不传 `--device` 时在网页里选串口，或让 daemon 恢复上次的参数。
 
+切换网页里的串口只切换查看对象，不会中断采集。工具栏显示所选串口的运行参数或上次保存的配置；只有点击「打开」，采集才会从原串口切到新串口。
+
 常用参数：
 
 | 参数 | 默认值 | 说明 |
@@ -70,6 +72,8 @@ cargo build --locked && python3 tests/e2e/sync.py
 ```
 
 第一条在两个平台都可运行；Unix 还会通过 PTY 验证串口双向收发和 WebSocket 广播积压恢复。第二条是 Linux 端到端测试：自建两个 PTY、临时 SQLite 和 Chromium 实例，按编号核对日志 DOM、xterm 滚动缓冲和数据库内容。需要 Python 3、Node.js 和 Chromium/Chrome；找不到浏览器时用 `CHROME` 指定可执行文件路径。
+
+有 Chrome 和 `uv` 时，`uv run tests/e2e/port_switch.py` 可在不接硬件的情况下验证网页切换串口、参数回显和开关按钮。也可用 `CHROME` 指定 Chromium 路径。
 
 Windows 如有一对互连的虚拟或物理串口，可以额外验证实际 COM 收发、入库及关闭。把下面的端口号替换为这对端口：
 

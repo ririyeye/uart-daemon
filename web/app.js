@@ -7,6 +7,11 @@ const deviceSel = document.getElementById("device");
 let preferredDevice = "";
 let lastPortKey = "";
 let knownPorts = [];
+let frameKey = "";
+let portsRequest = 0;
+let statusRequest = 0;
+let portBusy = false;
+const draftFrames = new Map();
 const baudInput = document.getElementById("baud");
 const bitsSel = document.getElementById("bits");
 const paritySel = document.getElementById("parity");
@@ -60,7 +65,6 @@ const state = {
   loadingHistory: false,
   rendering: false,
   renderedChunkId: 0,
-  active: false,
   activeSession: null,
   error: "",
   chunks: [],
@@ -106,13 +110,13 @@ logEl.addEventListener("wheel", (event) => {
 }, { capture: true, passive: false });
 term.onData((data) => {
   if (!canSend() || !data) return;
-  send({ t: "write_text", text: data });
+  send({ t: "write_text", text: data, session_id: state.liveSessionId });
 });
 term.onBinary((data) => {
   if (!canSend() || !data) return;
   const bytes = new Uint8Array(data.length);
   for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
-  send({ t: "write_b64", b64: b64FromBytes(bytes) });
+  send({ t: "write_b64", b64: b64FromBytes(bytes), session_id: state.liveSessionId });
 });
 
 loadPrefs();
@@ -141,7 +145,8 @@ document.querySelectorAll(".modes button").forEach((button) => {
 
 refreshBtn.addEventListener("click", refreshPorts);
 portBtn.addEventListener("click", () => {
-  if (state.active) closePort();
+  const session = selectedSession();
+  if (session) closePort(session.id);
   else openPort();
 });
 showTxBox.addEventListener("change", () => {
@@ -173,9 +178,12 @@ sessionSel.addEventListener("change", () => {
   }
 });
 deviceSel.addEventListener("change", () => {
+  preferredDevice = deviceSel.value;
+  state.error = "";
+  syncPortFrame();
   savePrefs();
-  applyPortFrame(deviceSel.value);
   viewDevice(deviceSel.value);
+  poll();
 });
 for (const el of [baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox, eolSel]) {
   el.addEventListener("change", savePrefs);
@@ -193,6 +201,7 @@ function connect() {
   socket.onopen = () => {
     if (gen !== state.socketGen) return;
     state.connected = true;
+    if (gen > 1) refreshPorts();
     subscribe(state.target);
     renderStatus();
   };
@@ -226,6 +235,8 @@ function subscribe(target) {
   state.liveSessionId = null;
   state.loadingHistory = false;
   send({ ...target, request_id: ++state.requestId, max_bytes: TAIL });
+  syncSessionSelect();
+  renderStatus();
 }
 
 // Only retain an older prefix if the two windows share a real row (IDs may be sparse).
@@ -294,13 +305,17 @@ function applyBacklog(msg) {
   state.lineBudget = state.pinned ? Math.max(LOG_WINDOW, previousLength + LOG_WINDOW) : LOG_WINDOW;
   state.chunkBudget = Math.max(TAIL * 4, state.chunkBytes);
   if (msg.session && msg.active_session_id && msg.active_session_id === msg.session.id) {
-    state.active = true;
+    ++statusRequest;
     state.activeSession = msg.session;
+  } else if (state.activeSession && state.activeSession.id !== msg.active_session_id) {
+    ++statusRequest;
+    state.activeSession = null;
   }
-  if (state.viewDevice && [...deviceSel.options].some((opt) => opt.value === state.viewDevice)) {
-    deviceSel.value = state.viewDevice;
-    preferredDevice = state.viewDevice;
+  if (state.target.t !== "subscribe_device") {
+    const port = viewedPort();
+    if (port) deviceSel.value = preferredDevice = port.path;
   }
+  syncPortFrame();
   paint(true);
   renderStatus();
   syncSessionSelect();
@@ -347,17 +362,16 @@ function appendLines(msg) {
 }
 
 function onSession(msg) {
-  state.active = !!msg.active;
-  if (msg.session) state.activeSession = msg.session;
-  else if (!msg.active) state.activeSession = null;
-  if (msg.error) state.error = msg.error;
+  ++statusRequest;
+  if (msg.active) state.activeSession = msg.session;
+  else if (!msg.session || state.activeSession?.id === msg.session.id) state.activeSession = null;
+  if (msg.session?.id === state.viewedId) state.viewed = msg.session;
+  if (msg.error && sessionMatches(msg.session, deviceSel.value)) state.error = msg.error;
   else if (msg.active) state.error = "";
-  if (msg.active && msg.session && msg.session.id !== state.liveSessionId &&
-      (state.target.t === "subscribe_latest" ||
-       (state.target.t === "subscribe_device" && devKey(msg.session.device) === devKey(state.target.device)))) {
-    subscribe(state.target);
-  }
+  if (msg.active) followSession(msg.session);
+  syncPortFrame();
   renderStatus();
+  refreshPorts();
   refreshSessions();
 }
 
@@ -522,12 +536,28 @@ function pauseWindow() {
   renderStatus();
 }
 
-function devKey(path) {
-  if (!path) return "";
-  const com = comName(path);
-  if (com) return "com:" + com;
-  const parts = String(path).split("/").filter(Boolean);
-  return "path:" + (parts[parts.length - 1] || "");
+function samePort(a, b) {
+  return !!a && !!b && (a === b || (comName(a) !== "" && comName(a) === comName(b)));
+}
+
+function sessionMatches(session, path) {
+  return session && (samePort(session.device, path) || samePort(session.device_path, path));
+}
+
+function selectedSession() {
+  return sessionMatches(state.activeSession, deviceSel.value) ? state.activeSession : null;
+}
+
+function followSession(session) {
+  if (state.connected && session && session.id !== state.liveSessionId &&
+      (state.target.t === "subscribe_latest" ||
+       (state.target.t === "subscribe_device" && sessionMatches(session, state.target.device)))) {
+    subscribe(state.target);
+  }
+}
+
+function viewedPort() {
+  return knownPorts.find(p => samePort(p.path, state.viewDevice) || sessionMatches(state.viewed, p.path));
 }
 
 function comName(path) {
@@ -587,42 +617,39 @@ function updateEmpty() {
 }
 
 function renderStatus() {
-  const viewing = state.viewed;
-  const liveHere = !!(
-    state.active &&
-    viewing &&
-    state.activeSession &&
-    viewing.id === state.activeSession.id
-  );
-  dot.className = "dot" + (state.error && !state.active ? " err" : liveHere ? " on" : "");
+  const deviceView = state.target.t === "subscribe_device";
+  const selected = selectedSession();
+  const viewing = !deviceView || sessionMatches(state.viewed, deviceSel.value) ? state.viewed : null;
+  const live = deviceView ? selected : viewing?.id === state.activeSession?.id ? state.activeSession : null;
+  dot.className = "dot" + (state.error && !live ? " err" : live ? " on" : "");
   if (!state.connected) statusText.textContent = "与 daemon 断开，正在重连…";
   else if (!state.booted) statusText.textContent = "正在载入…";
-  else if (liveHere) {
-    statusText.textContent = `记录中 · ${viewing.device} @ ${viewing.baud} ${viewing.frame} · 会话 #${viewing.id}`;
+  else if (live) {
+    statusText.textContent = `记录中 · ${live.device} @ ${live.baud} ${live.frame} · 会话 #${live.id}`;
+  } else if (deviceView && deviceSel.value) {
+    statusText.textContent = `${deviceSel.value} 未打开` + (viewing ? ` · 历史会话 #${viewing.id} · 只读` : "");
   } else if (viewing) {
     statusText.textContent = `历史会话 #${viewing.id} · ${viewing.device} @ ${viewing.baud} ${viewing.frame} · 只读`;
   } else statusText.textContent = "还没有记录";
 
-  const rx = liveHere ? state.activeSession.rx_bytes || 0 : viewing ? viewing.rx_bytes || 0 : 0;
-  const tx = liveHere ? state.activeSession.tx_bytes || 0 : viewing ? viewing.tx_bytes || 0 : 0;
-  const last = liveHere ? state.activeSession.last_rx_wall_ns : null;
+  const rx = (live || viewing)?.rx_bytes || 0;
+  const tx = (live || viewing)?.tx_bytes || 0;
+  const last = live?.last_rx_wall_ns;
   counters.textContent = `RX ${fmtBytes(rx)} · TX ${fmtBytes(tx)}` + (last ? ` · 最近接收 ${fmtNs(last)}` : "");
   note.textContent = state.error || (state.paused ? "已固定历史窗口，采集仍在继续。点「返回最新」恢复实时显示。" : state.truncated ? "正在显示最近一段，可上翻加载更早记录。" : "");
   document.getElementById("latest-window").hidden = !state.pinned;
   const sendOk = canSend();
   lineInput.disabled = !sendOk;
   sendBtn.disabled = !sendOk;
+  downloadBtn.disabled = state.awaitingBacklog || !state.viewedId;
   syncPortButton();
 }
 
 function canSend() {
   return !!(
     state.connected &&
-    state.active &&
-    state.viewed &&
-    state.activeSession &&
-    state.liveSessionId === state.viewed.id &&
-    state.viewed.id === state.activeSession.id
+    state.liveSessionId &&
+    state.liveSessionId === selectedSession()?.id
   );
 }
 
@@ -649,6 +676,7 @@ async function openPort() {
       }),
     });
     const body = await res.json();
+    if (device !== deviceSel.value) return;
     if (!res.ok || body.ok === false) {
       setError(body.error || "打开失败");
       return;
@@ -657,26 +685,26 @@ async function openPort() {
     subscribe({ t: "subscribe_latest" });
     term.focus();
   } catch (err) {
-    setError(String(err));
+    if (device === deviceSel.value) setError(String(err));
   } finally {
-    setBusy(false);
     refreshPorts();
     refreshSessions();
-    poll();
+    await poll();
+    setBusy(false);
   }
 }
 
-async function closePort() {
+async function closePort(id) {
   setBusy(true);
   try {
-    const res = await fetch("/api/session", { method: "DELETE" });
+    const res = await fetch(`/api/session?session_id=${id}`, { method: "DELETE" });
     const body = await res.json();
     if (!res.ok || body.ok === false) setError(body.error || "关闭失败");
   } catch (err) {
     setError(String(err));
   } finally {
+    await poll();
     setBusy(false);
-    poll();
     refreshSessions();
   }
 }
@@ -684,47 +712,41 @@ async function closePort() {
 function sendLine() {
   if (!canSend()) return;
   const suffix = eolSel.value === "lf" ? "\n" : eolSel.value === "crlf" ? "\r\n" : "\r";
-  send({ t: "write_text", text: lineInput.value + suffix });
+  send({ t: "write_text", text: lineInput.value + suffix, session_id: state.liveSessionId });
   lineInput.value = "";
 }
 
 async function refreshPorts() {
+  const request = ++portsRequest;
   try {
     const res = await fetch("/api/ports");
     const body = await res.json();
-    fillPorts(body.ports || []);
+    if (request !== portsRequest) return;
+    if (!res.ok || !body.ok) throw Error(body.error || "扫描串口失败");
+    fillPorts(body.ports);
   } catch (err) {
-    setError(String(err));
+    if (request === portsRequest) setError(String(err));
   }
 }
 
 function fillPorts(ports) {
   knownPorts = ports;
   const key = ports.map((port) => `${port.path}|${port.label}`).join("\n");
-  const wanted = deviceSel.value || preferredDevice;
-  if (key === lastPortKey && [...deviceSel.options].some((opt) => opt.value === wanted)) return;
-  lastPortKey = key;
-  deviceSel.replaceChildren();
-  if (!ports.length) {
-    const empty = document.createElement("option");
-    empty.value = "";
-    empty.textContent = "没有串口";
-    deviceSel.appendChild(empty);
-    return;
+  const wanted = state.target.t === "subscribe_device" ? state.target.device :
+    viewedPort()?.path || deviceSel.value || preferredDevice;
+  if (key !== lastPortKey || !ports.length) {
+    lastPortKey = key;
+    deviceSel.replaceChildren();
+    if (!ports.length) deviceSel.add(new Option("没有串口", ""));
+    for (const port of ports) deviceSel.add(new Option(port.label || port.name, port.path));
   }
-  for (const port of ports) {
-    const opt = document.createElement("option");
-    opt.value = port.path;
-    opt.textContent = port.label || port.name;
-    deviceSel.appendChild(opt);
+  deviceSel.value = ports.find(p => samePort(p.path, wanted))?.path || ports[0]?.path || "";
+  if (deviceSel.value) preferredDevice = deviceSel.value;
+  if (deviceSel.value && state.target.t === "subscribe_device" && !samePort(deviceSel.value, wanted)) {
+    viewDevice(deviceSel.value);
   }
-  const match = ports.find((port) => {
-    if (port.path === wanted) return true;
-    const com = comName(port.path);
-    return com ? com === comName(wanted) : wanted.endsWith("/" + port.name);
-  });
-  deviceSel.value = match ? match.path : ports[0].path;
-  preferredDevice = deviceSel.value;
+  syncPortFrame();
+  renderStatus();
 }
 
 async function refreshSessions() {
@@ -752,17 +774,25 @@ async function refreshSessions() {
 }
 
 async function poll() {
+  const request = ++statusRequest;
   try {
     const res = await fetch("/api/session");
     const body = await res.json();
-    state.active = !!body.active;
-    state.activeSession = body.session || null;
-    if (body.error) state.error = body.error;
+    if (request !== statusRequest) return;
+    if (!res.ok || !body.ok) throw Error(body.error || "读取串口状态失败");
+    const previousId = state.activeSession?.id;
+    state.activeSession = body.active ? body.session : null;
+    if (previousId !== state.activeSession?.id) {
+      followSession(state.activeSession);
+      refreshPorts();
+    }
+    if (body.error && (state.target.t !== "subscribe_device" || state.viewedId === body.latest_id &&
+        sessionMatches(state.viewed, deviceSel.value))) state.error = body.error;
     else if (body.active) state.error = "";
+    syncPortFrame();
     renderStatus();
   } catch (err) {
-    state.connected = false;
-    renderStatus();
+    if (request === statusRequest) setError(String(err));
   }
 }
 
@@ -792,16 +822,29 @@ function syncSessionSelect() {
   if ([...sessionSel.options].some((opt) => opt.value === want)) sessionSel.value = want;
 }
 
-function applyPortFrame(path) {
-  const port = knownPorts.find((item) => item.path === path);
-  if (!port || port.baud == null) return;
-  baudInput.value = port.baud;
-  if (port.data_bits) bitsSel.value = String(port.data_bits);
-  if (port.parity) paritySel.value = port.parity;
-  if (port.stop_bits) stopSel.value = port.stop_bits;
-  if (port.flow) flowSel.value = port.flow;
-  dtrBox.checked = !!port.dtr;
-  rtsBox.checked = !!port.rts;
+function syncPortFrame() {
+  const path = deviceSel.value;
+  const live = selectedSession();
+  const saved = knownPorts.find(p => p.path === path && p.baud != null);
+  const recent = state.target.t !== "subscribe" && sessionMatches(state.viewed, path) ? state.viewed : null;
+  const frame = live || saved || recent;
+  // Only reapply when the device or its actual settings change. Polling must not
+  // overwrite what the user is typing into the closed port's baud field.
+  const key = JSON.stringify([path, live?.id, frame?.baud, frame?.data_bits,
+    frame?.parity, frame?.stop_bits, frame?.flow, frame?.dtr, frame?.rts]);
+  if (key === frameKey) return;
+  frameKey = key;
+  const f = frame || draftFrames.get(path) || {};
+  baudInput.value = f.baud ?? 115200;
+  bitsSel.value = String(f.data_bits ?? 8);
+  paritySel.value = f.parity ?? "none";
+  stopSel.value = String(f.stop_bits ?? 1);
+  flowSel.value = f.flow ?? "none";
+  dtrBox.checked = !!f.dtr;
+  rtsBox.checked = !!f.rts;
+  for (const el of [baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox]) {
+    el.disabled = !!live || !path;
+  }
 }
 
 function setError(message) {
@@ -810,15 +853,14 @@ function setError(message) {
   renderStatus();
 }
 
-let portBusy = false;
-
 function syncPortButton() {
-  const running = !!state.active;
+  const running = !!selectedSession();
   portBtn.textContent = running ? "关闭" : "打开";
   portBtn.classList.toggle("primary", !running);
   portBtn.classList.toggle("stop", running);
-  portBtn.disabled = portBusy || !state.connected;
-  portBtn.title = running ? "关闭串口，停止记录" : "按当前参数打开串口";
+  portBtn.disabled = portBusy || !state.connected || !deviceSel.value;
+  portBtn.title = running ? "关闭所选串口，停止记录" : state.activeSession ?
+    `打开所选串口并停止 ${state.activeSession.device} 的采集` : "按当前参数打开串口";
 }
 
 function setBusy(busy) {
@@ -923,14 +965,10 @@ function nearBottom(el) {
 function loadPrefs() {
   let prefs = {};
   try { prefs = JSON.parse(localStorage.getItem(PREF) || "{}"); } catch (err) { prefs = {}; }
-  if (prefs.device && !prefs.device.includes("/by-id/")) preferredDevice = prefs.device;
-  if (prefs.baud) baudInput.value = prefs.baud;
-  if (prefs.bits) bitsSel.value = prefs.bits;
-  if (prefs.parity) paritySel.value = prefs.parity;
-  if (prefs.stop) stopSel.value = prefs.stop;
-  if (prefs.flow) flowSel.value = prefs.flow;
-  dtrBox.checked = !!prefs.dtr;
-  rtsBox.checked = !!prefs.rts;
+  if (prefs.device && !prefs.device.includes("/by-id/")) {
+    preferredDevice = comName(prefs.device) || prefs.device;
+    draftFrames.set(preferredDevice, prefsFrame(prefs));
+  }
   if (prefs.eol) eolSel.value = prefs.eol;
   if (prefs.mode) state.mode = prefs.mode;
   state.showTx = !!prefs.showTx;
@@ -951,5 +989,11 @@ function savePrefs() {
     mode: state.mode,
     showTx: state.showTx,
   };
+  if (prefs.device) draftFrames.set(prefs.device, prefsFrame(prefs));
   localStorage.setItem(PREF, JSON.stringify(prefs));
+}
+
+function prefsFrame(prefs) {
+  return { baud: prefs.baud, data_bits: prefs.bits, parity: prefs.parity,
+    stop_bits: prefs.stop, flow: prefs.flow, dtr: prefs.dtr, rts: prefs.rts };
 }

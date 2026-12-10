@@ -196,9 +196,21 @@ async fn open_session(
     })))
 }
 
-async fn close_session(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+struct CloseQuery {
+    session_id: Option<i64>,
+}
+
+async fn close_session(
+    State(app): State<App>,
+    Query(query): Query<CloseQuery>,
+) -> Result<Json<Value>, ApiError> {
     let app2 = app.clone();
-    blocking(move || app2.close().map_err(ApiError::bad)).await?;
+    blocking(move || {
+        app2.close_if_current(query.session_id)
+            .map_err(ApiError::conflict)
+    })
+    .await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -436,7 +448,7 @@ async fn handle_text(
         }
         "write_text" => {
             let data = msg.text.unwrap_or_default().into_bytes();
-            if let Err(message) = app.write(&data, "web") {
+            if let Err(message) = app.write_if_current(&data, "web", msg.session_id) {
                 socket
                     .send(Message::Text(error_text(&message)))
                     .await
@@ -445,7 +457,7 @@ async fn handle_text(
         }
         "write_b64" => match decode_b64(msg.b64.as_deref().unwrap_or("")) {
             Ok(data) => {
-                if let Err(message) = app.write(&data, "web") {
+                if let Err(message) = app.write_if_current(&data, "web", msg.session_id) {
                     socket
                         .send(Message::Text(error_text(&message)))
                         .await
@@ -1078,6 +1090,7 @@ fn session_json(
     json!({
         "id": row.id,
         "device": row.device,
+        "device_path": crate::ports::resolved_device(&row.device),
         "baud": row.baud,
         "data_bits": row.data_bits,
         "parity": row.parity,
@@ -1543,6 +1556,7 @@ mod tests {
         let payload: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(payload["t"], "backlog");
         assert_eq!(payload["session"]["id"], session.id);
+        assert_eq!(payload["session"]["rx_bytes"], 3);
         assert_eq!(payload["show_marker"], false);
         assert_eq!(payload["history_lines"][0]["text"], "hi");
         assert_eq!(
@@ -1777,6 +1791,27 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{stopped}");
         assert_eq!(stopped["active"], false);
+    }
+
+    #[tokio::test]
+    async fn closing_a_stale_selection_conflicts_but_unconditional_close_is_idempotent() {
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
+        for (uri, expected) in [
+            ("/api/session?session_id=42", StatusCode::CONFLICT),
+            ("/api/session", StatusCode::OK),
+        ] {
+            let (status, _) = llm_body(
+                app.clone(),
+                Request::builder()
+                    .method("DELETE")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, expected);
+        }
     }
 
     #[tokio::test]

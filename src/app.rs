@@ -185,13 +185,29 @@ impl App {
     }
 
     pub fn close(&self) -> Result<(), String> {
+        self.close_if_current(None)
+    }
+
+    pub fn close_if_current(&self, expected: Option<i64>) -> Result<(), String> {
         let mut slots = self.slots();
+        if expected.is_some() && slots.capture.as_ref().map(|c| c.session_id) != expected {
+            return Err("串口会话已切换，请按当前状态重试".into());
+        }
         slots.capture.take();
         slots.last_error = None;
         Ok(())
     }
 
     pub fn write(&self, data: &[u8], source: &str) -> Result<usize, String> {
+        self.write_if_current(data, source, None)
+    }
+
+    pub fn write_if_current(
+        &self,
+        data: &[u8],
+        source: &str,
+        expected: Option<i64>,
+    ) -> Result<usize, String> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -203,6 +219,9 @@ impl App {
         let Some(capture) = slots.capture.as_ref().filter(|capture| capture.running()) else {
             return Err("串口未打开".into());
         };
+        if expected.is_some_and(|id| id != capture.session_id) {
+            return Err("串口会话已切换，数据未发送".into());
+        }
         let req = WriteReq {
             data: data.to_vec(),
             source: clip_source(source),
@@ -353,8 +372,8 @@ impl App {
                 },
                 0,
                 false,
-                0,
-                0,
+                session.as_ref().map_or(0, |row| row.rx_bytes.max(0) as u64),
+                session.as_ref().map_or(0, |row| row.tx_bytes.max(0) as u64),
                 None,
             )
         };
@@ -484,6 +503,34 @@ mod tests {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn stale_browser_input_never_reaches_the_current_write_queue() {
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
+        let (write_tx, writes) = sync_channel(2);
+        let (_rx, wake) = wake_pair().unwrap();
+        // Keep a capture slot live without opening a device; inspect its actual send queue.
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        app.slots().capture = Some(Capture {
+            session_id: 2,
+            device: "test".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            write_tx,
+            wake,
+            join: Some(std::thread::spawn(move || {
+                let _ = finished.recv();
+            })),
+            stats: Arc::new(Stats::new()),
+        });
+        assert!(app.write_if_current(b"old", "web", Some(1)).is_err());
+        assert!(writes.try_recv().is_err());
+        app.write_if_current(b"current", "web", Some(2)).unwrap();
+        app.write(b"legacy", "api").unwrap();
+        assert_eq!(writes.try_recv().unwrap().data, b"current");
+        assert_eq!(writes.try_recv().unwrap().data, b"legacy");
+        drop(finish);
+    }
+
     #[cfg(unix)]
     #[test]
     fn pty_roundtrip_keeps_time_and_raw_bytes() {
@@ -523,6 +570,7 @@ mod tests {
             })
             .expect("打开采集串口");
 
+        assert!(app.close_if_current(Some(session.id - 1)).is_err());
         master.write_all(b"hello\n").unwrap();
         let line = wait_line(&tmp.db, session.id, "hello");
         let span = tmp
@@ -537,7 +585,11 @@ mod tests {
         assert!(line.start_mono_ns > 0);
         assert!(!line.broken);
 
-        app.write(b"ping\r", "test").unwrap();
+        assert!(app
+            .write_if_current(b"stale\r", "test", Some(session.id - 1))
+            .is_err());
+        app.write_if_current(b"ping\r", "test", Some(session.id))
+            .unwrap();
         master.set_timeout(Duration::from_millis(200)).unwrap();
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -562,7 +614,7 @@ mod tests {
             .unwrap();
         assert_eq!(tx_chunk.data, b"ping\r");
         assert_eq!(tx_chunk.source.as_deref(), Some("test"));
-        app.close().unwrap();
+        app.close_if_current(Some(session.id)).unwrap();
         assert!(!app.status().unwrap().active);
         let ended = tmp.db.session(session.id).unwrap().unwrap();
         assert!(ended.ended_mono_ns.is_some());
