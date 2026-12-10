@@ -130,6 +130,19 @@ input:focus, select:focus, button:focus-visible {
 }
 .hidden { display: none !important; }
 
+.toast {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 8px 14px;
+  border: 1px solid #5d8eb8;
+  border-radius: 8px;
+  background: #243044;
+  color: #d6ecff;
+  pointer-events: none;
+}
 .empty {
   position: absolute;
   inset: 0;

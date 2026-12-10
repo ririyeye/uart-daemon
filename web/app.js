@@ -26,6 +26,7 @@ const counters = document.getElementById("counters");
 const note = document.getElementById("note");
 const dot = document.getElementById("dot");
 const emptyEl = document.getElementById("empty");
+const toastEl = document.getElementById("toast");
 const termEl = document.getElementById("term");
 const logEl = document.getElementById("log-view");
 const hexEl = document.getElementById("hex-view");
@@ -76,12 +77,18 @@ const term = new Terminal({
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(termEl);
-term.onScroll(() => {
-  const buffer = term.buffer.active;
-  if (state.rendering || state.loadingHistory || !state.historyHasMore) return;
-  if (buffer.baseY === 0 || buffer.viewportY > 0) return;
-  loadOlderHistory();
-});
+termEl.addEventListener("wheel", (event) => {
+  if (state.mode !== "terminal" || event.deltaY >= 0) return;
+  if (term.buffer.active.viewportY > 0) return;
+  event.preventDefault();
+  requestOlderHistory();
+}, { capture: true, passive: false });
+logEl.addEventListener("wheel", (event) => {
+  if (state.mode !== "log" || event.deltaY >= 0) return;
+  if (logEl.scrollTop > 0) return;
+  event.preventDefault();
+  requestOlderHistory();
+}, { capture: true, passive: false });
 term.onData((data) => {
   if (!canSend() || !data) return;
   send({ t: "write_text", text: data });
@@ -212,14 +219,30 @@ function onMessage(msg) {
 }
 
 function applyBacklog(msg) {
+  const previousDevice = state.viewDevice;
   state.booted = true;
   state.viewed = msg.session || null;
   state.viewDevice = msg.device || (msg.session && msg.session.device) || state.viewDevice;
   state.showMarker = !!msg.show_marker;
   state.liveSessionId = state.showMarker && msg.session ? msg.session.id : null;
   state.viewedId = state.liveSessionId;
-  state.historyLines = msg.history_lines || [];
-  state.historyHasMore = !!msg.history_has_more;
+  const incoming = msg.history_lines || [];
+  const sameDevice = previousDevice && devKey(previousDevice) === devKey(state.viewDevice);
+  // 串口还在刷的时候，滞后的 backlog 会重发最近一页。已经翻出来的更早行按 id 留住，避免接缝被冲掉。
+  if (sameDevice && state.historyLines.length && incoming.length) {
+    const floor = incoming[0].id;
+    const byId = new Map();
+    for (const line of state.historyLines) {
+      if (line.id < floor) byId.set(line.id, line);
+    }
+    for (const line of incoming) byId.set(line.id, line);
+    const keptOlder = [...byId.keys()].some((id) => id < floor);
+    state.historyLines = [...byId.values()].sort((a, b) => a.id - b.id);
+    if (!keptOlder) state.historyHasMore = !!msg.history_has_more;
+  } else {
+    state.historyLines = incoming;
+    state.historyHasMore = !!msg.history_has_more;
+  }
   state.chunks = (msg.chunks || []).map(decodeChunk);
   state.lines = msg.lines || [];
   state.lastChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
@@ -292,7 +315,7 @@ function paint(rebuildTerminal) {
 
 function renderTerminal(options) {
   const stick = !options || options.stick !== false;
-  const scrollToLine = options && Number.isFinite(options.scrollToLine) ? options.scrollToLine : null;
+  const anchorId = options && Number.isFinite(options.anchorId) ? options.anchorId : null;
   const parts = [];
   for (const chunk of state.chunks) {
     if (chunk.id <= state.clearedBefore) continue;
@@ -300,9 +323,15 @@ function renderTerminal(options) {
     parts.push(chunk.bytes);
   }
   const includedMax = parts.length ? state.chunks[state.chunks.length - 1].id : 0;
+  let prefixLines = [];
+  let restLines = state.historyLines;
+  if (anchorId != null) {
+    prefixLines = state.historyLines.filter((line) => line.id < anchorId);
+    restLines = state.historyLines.filter((line) => line.id >= anchorId);
+  }
   state.rendering = true;
   term.reset();
-  const finish = () => {
+  const finish = (anchorRow) => {
     const extra = [];
     for (const chunk of state.chunks) {
       if (chunk.id <= includedMax || chunk.id <= state.clearedBefore) continue;
@@ -312,29 +341,41 @@ function renderTerminal(options) {
     const place = () => {
       state.renderedChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
       state.rendering = false;
-      if (scrollToLine != null) term.scrollToLine(scrollToLine);
+      if (anchorRow != null) term.scrollToLine(anchorRow);
       else if (stick) term.scrollToBottom();
     };
     if (extra.length) term.write(concat(extra), place);
     else place();
   };
   const live = concat(parts);
-  const history = historyText();
-  const afterHistory = () => {
-    if (live.length) term.write(live, finish);
-    else finish();
+  const writeRest = (anchorRow) => {
+    const history = historyText(restLines, true);
+    const afterHistory = () => {
+      if (live.length) term.write(live, () => finish(anchorRow));
+      else finish(anchorRow);
+    };
+    if (history) term.write(history, afterHistory);
+    else afterHistory();
   };
-  if (history) term.write(history, afterHistory);
-  else afterHistory();
+  const prefix = historyText(prefixLines, false);
+  if (prefix) {
+    term.write(prefix, () => {
+      const buffer = term.buffer.active;
+      writeRest(buffer.baseY + buffer.cursorY);
+    });
+  } else {
+    writeRest(anchorId != null ? 0 : null);
+  }
 }
 
-function historyText() {
+function historyText(lines, withMarker) {
+  const rows = lines || state.historyLines;
   let text = "";
-  for (const line of state.historyLines) {
+  for (const line of rows) {
     if (!state.showTx && line.dir === "tx") continue;
     text += line.text + "\r\n";
   }
-  if (state.showMarker) text += "\x1b[90m—— 以上是历史数据 ——\x1b[0m\r\n";
+  if (withMarker && state.showMarker) text += "\x1b[90m—— 以上是历史数据 ——\x1b[0m\r\n";
   return text;
 }
 
@@ -353,29 +394,62 @@ function viewDevice(path) {
   send({ t: "subscribe_device", device: path, max_bytes: TAIL });
 }
 
+const HISTORY_PAGE = 200;
+let toastTimer = 0;
+
+function showToast(message) {
+  toastEl.textContent = message;
+  toastEl.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 1600);
+}
+
+function requestOlderHistory() {
+  if (state.loadingHistory || state.rendering) return;
+  if (!state.viewDevice || !state.historyHasMore || !state.historyLines.length) {
+    showToast("没有更多历史数据");
+    return;
+  }
+  loadOlderHistory();
+}
+
 async function loadOlderHistory() {
   if (state.loadingHistory || !state.historyHasMore || !state.viewDevice || !state.historyLines.length) return;
-  const oldest = state.historyLines[0].id;
+  const anchorId = state.historyLines[0].id;
+  const device = state.viewDevice;
   state.loadingHistory = true;
   try {
+    // 多取一行，把当前最老的那行也带回来，对上以后再丢掉。
     const query = new URLSearchParams({
-      device: state.viewDevice,
-      before_id: String(oldest),
-      limit: "1000",
+      device,
+      before_id: String(anchorId + 1),
+      limit: String(HISTORY_PAGE + 1),
     });
     if (state.liveSessionId) query.set("exclude_session", String(state.liveSessionId));
     const res = await fetch("/api/lines?" + query.toString());
     const body = await res.json();
-    const older = body.lines || [];
-    if (!older.length) {
+    if (state.viewDevice !== device || !state.historyLines.some((line) => line.id === anchorId)) return;
+    const seen = new Set(state.historyLines.map((line) => line.id));
+    const fresh = [];
+    for (const line of body.lines || []) {
+      if (!line || line.id >= anchorId || seen.has(line.id)) continue;
+      seen.add(line.id);
+      fresh.push(line);
+    }
+    fresh.sort((a, b) => a.id - b.id);
+    const trimmed = fresh.length > HISTORY_PAGE;
+    if (trimmed) fresh.splice(0, fresh.length - HISTORY_PAGE);
+    if (!fresh.length) {
       state.historyHasMore = false;
+      showToast("没有更多历史数据");
       return;
     }
-    const added = older.length;
-    state.historyLines = older.concat(state.historyLines);
-    state.historyHasMore = !!body.has_more;
-    renderTerminal({ stick: false, scrollToLine: added });
-    if (state.mode === "log") renderLog();
+    const byId = new Map(state.historyLines.map((line) => [line.id, line]));
+    for (const line of fresh) byId.set(line.id, line);
+    state.historyLines = [...byId.values()].sort((a, b) => a.id - b.id);
+    state.historyHasMore = !!body.has_more || trimmed;
+    if (state.mode === "terminal") renderTerminal({ stick: false, anchorId });
+    if (state.mode === "log") renderLog({ anchorId });
   } catch (err) {
     setError(String(err));
   } finally {
@@ -389,17 +463,25 @@ function devKey(path) {
   return parts[parts.length - 1] || "";
 }
 
-function renderLog() {
-  const stick = nearBottom(logEl);
+function renderLog(options) {
+  const anchorId = options && Number.isFinite(options.anchorId) ? options.anchorId : null;
+  const stick = anchorId == null && nearBottom(logEl);
   const format = (line) => {
     const dir = (line.dir === "tx" ? "TX" : "RX") + (line.broken ? "*" : "");
     return `${fmtNs(line.start_wall_ns)}  ${dir}  #${line.start_chunk_id}:${line.start_off}..#${line.end_chunk_id}:${line.end_off}  ${line.text}`;
   };
-  const parts = state.historyLines.map(format);
+  const history = state.historyLines.map(format);
+  const parts = history.slice();
   if (state.showMarker) parts.push("—— 以上是历史数据 ——");
   parts.push(...state.lines.map(format));
   logEl.textContent = parts.join("\n");
-  if (stick) logEl.scrollTop = logEl.scrollHeight;
+  if (anchorId != null) {
+    const index = state.historyLines.findIndex((line) => line.id === anchorId);
+    const height = logEl.scrollHeight / Math.max(parts.length, 1);
+    logEl.scrollTop = Math.max(0, index) * height;
+  } else if (stick) {
+    logEl.scrollTop = logEl.scrollHeight;
+  }
 }
 
 function renderHex() {

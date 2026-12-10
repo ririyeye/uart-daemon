@@ -29,7 +29,8 @@ const SESSION_COLS: &str = "id, device, baud, data_bits, parity, stop_bits, flow
 pub const DEFAULT_TAIL_BYTES: usize = 256 * 1024;
 pub const MAX_TAIL_BYTES: usize = 2 * 1024 * 1024;
 pub const TAIL_LINES: usize = 800;
-pub const HISTORY_LINES: usize = 1000;
+/// 打开页面时先拿这么多行更早的文本，翻页也按这个大小。
+pub const HISTORY_LINES: usize = 200;
 
 /// 数据库文件、WAL、共享内存加在一起的上限。
 pub const MAX_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
