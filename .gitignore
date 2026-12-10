@@ -1,0 +1,5 @@
+/target
+/uart-data
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,145 @@
+:root {
+  --bg: #101318;
+  --panel: #171c24;
+  --panel-2: #202734;
+  --line: #313b4b;
+  --text: #e7eef7;
+  --muted: #8d9aab;
+  --accent: #3ddc97;
+  --accent-dim: #143528;
+  --warn: #e6c07b;
+  --danger: #f07178;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", sans-serif;
+}
+
+header, .toolbar, .status, footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+header { justify-content: space-between; }
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand strong { display: block; font-size: 14px; }
+.brand em { color: var(--muted); font-style: normal; font-size: 12px; }
+
+.mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+
+.modes { display: flex; gap: 4px; }
+
+button, input, select {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+button, select, input { padding: 6px 8px; }
+
+button { cursor: pointer; }
+button:hover { border-color: #4c5b70; }
+button.primary {
+  background: var(--accent-dim);
+  border-color: #2f8f68;
+  color: var(--accent);
+}
+button.on {
+  background: #243044;
+  border-color: #5d8eb8;
+  color: #d6ecff;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+
+input:focus, select:focus, button:focus-visible {
+  outline: 2px solid #3d6f99;
+  outline-offset: 1px;
+}
+
+.toolbar { flex-wrap: wrap; }
+.field { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; }
+.field.grow { flex: 1; min-width: 240px; }
+.field input, .field select { color: var(--text); min-width: 0; }
+#device, #baud { font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
+#device { width: 100%; }
+.check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+
+.status { color: var(--muted); min-height: 36px; }
+.status #status-text { color: var(--text); }
+#note { color: var(--warn); }
+.spacer { flex: 1; }
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.dot.on { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.dot.err { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+
+#stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #0e1116;
+}
+
+#term, .alt { height: 100%; width: 100%; }
+#term { padding: 6px 8px 8px; }
+.alt {
+  margin: 0;
+  overflow: auto;
+  padding: 12px 14px;
+  font: 12.5px/1.45 ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace;
+  white-space: pre;
+}
+.hidden { display: none !important; }
+
+.empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  pointer-events: none;
+  padding: 24px;
+  text-align: center;
+}
+
+footer { border-bottom: 0; border-top: 1px solid var(--line); }
+footer #line { flex: 1; font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
+.hint { color: var(--muted); white-space: nowrap; }
+
+.xterm { height: 100%; }
+.xterm-viewport { background: #0e1116 !important; }

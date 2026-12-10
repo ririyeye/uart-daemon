@@ -1,0 +1,447 @@
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use serialport::TTYPort;
+use tokio::sync::broadcast;
+use tracing::info;
+
+use crate::bus::{LiveEvent, SessionNote};
+use crate::capture::{
+    clip_source, io_loop, open_port, poke, wake_pipe, Stats, WriteReq, MAX_WRITE,
+};
+use crate::config::PortConfig;
+use crate::db::{clamp_tail_bytes, ChunkRow, Db, LineRow, SessionRow, TAIL_LINES};
+use crate::timeutil::stamp;
+
+#[derive(Clone)]
+pub struct App {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    db: Arc<Db>,
+    slots: Mutex<Slots>,
+    live: broadcast::Sender<LiveEvent>,
+}
+
+struct Slots {
+    capture: Option<Capture>,
+    last_error: Option<String>,
+}
+
+struct Capture {
+    session_id: i64,
+    device: String,
+    stop: Arc<AtomicBool>,
+    write_tx: SyncSender<WriteReq>,
+    wake: Option<std::os::fd::OwnedFd>,
+    join: Option<JoinHandle<()>>,
+    stats: Arc<Stats>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Capture {
+    fn running(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
+    }
+}
+
+pub struct Status {
+    pub active: bool,
+    pub error: Option<String>,
+    pub session: Option<SessionRow>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub last_rx_wall_ns: Option<i64>,
+    pub latest_id: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub enum BacklogTarget {
+    Latest,
+    Session(i64),
+}
+
+pub struct Backlog {
+    pub session: Option<SessionRow>,
+    pub active_session_id: Option<i64>,
+    pub chunks: Vec<ChunkRow>,
+    pub lines: Vec<LineRow>,
+    pub base_offset: u64,
+    pub truncated: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub last_rx_wall_ns: Option<i64>,
+}
+
+impl App {
+    pub fn new(db: Arc<Db>) -> Self {
+        let (live, _) = broadcast::channel(4096);
+        Self {
+            inner: Arc::new(Inner {
+                db,
+                slots: Mutex::new(Slots {
+                    capture: None,
+                    last_error: None,
+                }),
+                live,
+            }),
+        }
+    }
+
+    pub fn db(&self) -> Arc<Db> {
+        Arc::clone(&self.inner.db)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
+        self.inner.live.subscribe()
+    }
+
+    pub fn open(&self, cfg: PortConfig) -> Result<SessionRow, String> {
+        cfg.validate()?;
+        let port = open_port(&cfg)?;
+        self.start_with_port(port, cfg)
+    }
+
+    pub(crate) fn start_with_port(
+        &self,
+        port: TTYPort,
+        cfg: PortConfig,
+    ) -> Result<SessionRow, String> {
+        cfg.validate()?;
+        let db = Arc::clone(&self.inner.db);
+        let live = self.inner.live.clone();
+        {
+            let mut slots = self.slots();
+            self.reap(&mut slots);
+            slots.capture.take();
+            slots.last_error = None;
+        }
+        let session = db
+            .insert_session(&cfg, stamp())
+            .map_err(|err| format!("数据库错误: {err:#}"))?;
+        let (wake_r, wake_w) = wake_pipe().map_err(|err| format!("创建唤醒管道失败: {err}"))?;
+        let (write_tx, write_rx) = sync_channel(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Stats::new());
+        let stop_thread = Arc::clone(&stop);
+        let stats_thread = Arc::clone(&stats);
+        let db_thread = Arc::clone(&db);
+        let live_thread = live.clone();
+        let session_id = session.id;
+        let join = match std::thread::Builder::new()
+            .name("uart-io".into())
+            .spawn(move || {
+                io_loop(
+                    port,
+                    write_rx,
+                    wake_r,
+                    stop_thread,
+                    db_thread,
+                    live_thread,
+                    session_id,
+                    stats_thread,
+                )
+            }) {
+            Ok(join) => join,
+            Err(err) => {
+                let _ = db.end_session(session_id, stamp());
+                return Err(format!("启动采集线程失败: {err}"));
+            }
+        };
+        {
+            let mut slots = self.slots();
+            slots.capture = Some(Capture {
+                session_id,
+                device: cfg.device.clone(),
+                stop,
+                write_tx,
+                wake: Some(wake_w),
+                join: Some(join),
+                stats,
+            });
+        }
+        let _ = live.send(LiveEvent::Session(Arc::new(SessionNote {
+            active: true,
+            session: Some(session.clone()),
+            error: None,
+        })));
+        info!(session = session.id, device = %session.device, baud = session.baud, "串口已打开");
+        Ok(session)
+    }
+
+    pub fn close(&self) -> Result<(), String> {
+        let mut slots = self.slots();
+        slots.capture.take();
+        slots.last_error = None;
+        Ok(())
+    }
+
+    pub fn write(&self, data: &[u8], source: &str) -> Result<usize, String> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if data.len() > MAX_WRITE {
+            return Err("单次发送超过 1MB".into());
+        }
+        let mut slots = self.slots();
+        self.reap(&mut slots);
+        let Some(capture) = slots.capture.as_ref().filter(|capture| capture.running()) else {
+            return Err("串口未打开".into());
+        };
+        let req = WriteReq {
+            data: data.to_vec(),
+            source: clip_source(source),
+        };
+        match capture.write_tx.try_send(req) {
+            Ok(()) => {
+                if let Some(wake) = capture.wake.as_ref() {
+                    poke(wake.as_raw_fd());
+                }
+                Ok(data.len())
+            }
+            Err(TrySendError::Full(_)) => Err("发送队列已满，稍后再试".into()),
+            Err(TrySendError::Disconnected(_)) => Err("串口线程已退出".into()),
+        }
+    }
+
+    pub fn status(&self) -> anyhow::Result<Status> {
+        let (active, error) = {
+            let mut slots = self.slots();
+            self.reap(&mut slots);
+            let active = slots
+                .capture
+                .as_ref()
+                .filter(|capture| capture.running())
+                .map(|capture| (capture.session_id, Arc::clone(&capture.stats)));
+            (active, slots.last_error.clone())
+        };
+        let latest_id = self.inner.db.latest_id()?;
+        let Some((session_id, stats)) = active else {
+            return Ok(Status {
+                active: false,
+                error,
+                session: None,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                last_rx_wall_ns: None,
+                latest_id,
+            });
+        };
+        let session = self.inner.db.session(session_id)?;
+        let (rx_bytes, tx_bytes, last_rx_wall_ns) = stats.snapshot();
+        Ok(Status {
+            active: session.is_some(),
+            error,
+            session,
+            rx_bytes,
+            tx_bytes,
+            last_rx_wall_ns,
+            latest_id,
+        })
+    }
+
+    pub fn active_device(&self) -> Option<String> {
+        let mut slots = self.slots();
+        self.reap(&mut slots);
+        slots
+            .capture
+            .as_ref()
+            .filter(|capture| capture.running())
+            .map(|capture| capture.device.clone())
+    }
+
+    pub fn load_backlog(&self, target: BacklogTarget, max_bytes: usize) -> anyhow::Result<Backlog> {
+        let (active_id, stats) = self.active_capture();
+        let session_id = match target {
+            BacklogTarget::Session(id) => Some(id),
+            BacklogTarget::Latest => match active_id {
+                Some(id) => Some(id),
+                None => self.inner.db.latest_id()?,
+            },
+        };
+        let Some(session_id) = session_id else {
+            return Ok(self.empty_backlog(active_id));
+        };
+        let Some(session) = self.inner.db.session(session_id)? else {
+            anyhow::bail!("会话 {session_id} 不存在");
+        };
+        let window = self
+            .inner
+            .db
+            .tail_chunks(session_id, clamp_tail_bytes(Some(max_bytes)))?;
+        let lines = self.inner.db.lines_tail(session_id, TAIL_LINES)?;
+        let (rx_bytes, tx_bytes, last_rx_wall_ns) = if active_id == Some(session_id) {
+            stats.map(|stats| stats.snapshot()).unwrap_or((
+                session.rx_bytes.max(0) as u64,
+                session.tx_bytes.max(0) as u64,
+                None,
+            ))
+        } else {
+            (
+                session.rx_bytes.max(0) as u64,
+                session.tx_bytes.max(0) as u64,
+                None,
+            )
+        };
+        Ok(Backlog {
+            session: Some(session),
+            active_session_id: active_id,
+            chunks: window.chunks,
+            lines,
+            base_offset: window.base_offset,
+            truncated: window.truncated,
+            rx_bytes,
+            tx_bytes,
+            last_rx_wall_ns,
+        })
+    }
+
+    fn empty_backlog(&self, active_id: Option<i64>) -> Backlog {
+        Backlog {
+            session: None,
+            active_session_id: active_id,
+            chunks: Vec::new(),
+            lines: Vec::new(),
+            base_offset: 0,
+            truncated: false,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            last_rx_wall_ns: None,
+        }
+    }
+
+    fn active_capture(&self) -> (Option<i64>, Option<Arc<Stats>>) {
+        let mut slots = self.slots();
+        self.reap(&mut slots);
+        match slots.capture.as_ref().filter(|capture| capture.running()) {
+            Some(capture) => (Some(capture.session_id), Some(Arc::clone(&capture.stats))),
+            None => (None, None),
+        }
+    }
+
+    fn reap(&self, slots: &mut Slots) {
+        let finished = slots
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.running());
+        if !finished {
+            return;
+        }
+        if let Some(err) = slots
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.stats.error())
+        {
+            slots.last_error = Some(err);
+        }
+        slots.capture.take();
+    }
+
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.inner
+            .slots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{reconstruct_line, temp_db};
+    use crate::linebuf::Dir;
+    use serialport::SerialPort;
+    use serialport::TTYPort;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pty_roundtrip_keeps_time_and_raw_bytes() {
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
+        let (mut master, slave) = TTYPort::pair().expect("pty");
+        let path = slave.name().expect("slave path");
+        drop(slave);
+        let session = app
+            .open(PortConfig {
+                device: path,
+                baud: 115200,
+                data_bits: 8,
+                parity: "none".into(),
+                stop_bits: "1".into(),
+                flow: "none".into(),
+                dtr: false,
+                rts: false,
+                exclusive: false,
+            })
+            .expect("open pty");
+
+        master.write_all(b"hello\n").unwrap();
+        let line = wait_line(&tmp.db, session.id, "hello");
+        let span = tmp
+            .db
+            .chunks_span(session.id, line.start_chunk_id, line.end_chunk_id)
+            .unwrap();
+        assert_eq!(
+            reconstruct_line(&span, &line).as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert!(line.start_wall_ns > 1_000_000_000_000_000_000);
+        assert!(line.start_mono_ns > 0);
+        assert!(!line.broken);
+
+        app.write(b"ping\r", "test").unwrap();
+        master.set_timeout(Duration::from_millis(200)).unwrap();
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !got.windows(5).any(|w| w == b"ping\r") {
+            let mut buf = [0u8; 64];
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(err) => panic!("read master: {err}"),
+            }
+        }
+        assert!(got.windows(5).any(|w| w == b"ping\r"), "master saw {got:?}");
+        let tx = wait_line(&tmp.db, session.id, "ping");
+        assert_eq!(tx.dir, Dir::Tx);
+        assert!(tx.start_mono_ns >= line.start_mono_ns);
+        let chunks = tmp.db.tail_chunks(session.id, 8192).unwrap();
+        let tx_chunk = chunks
+            .chunks
+            .iter()
+            .find(|chunk| chunk.dir == Dir::Tx)
+            .unwrap();
+        assert_eq!(tx_chunk.data, b"ping\r");
+        assert_eq!(tx_chunk.source.as_deref(), Some("test"));
+        app.close().unwrap();
+    }
+
+    fn wait_line(db: &Db, session: i64, text: &str) -> crate::db::LineRow {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let lines = db.lines_tail(session, 30).unwrap();
+            if let Some(line) = lines.into_iter().find(|line| line.text == text) {
+                return line;
+            }
+            if Instant::now() > deadline {
+                panic!("timed out waiting for {text:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>串口采集</title>
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <strong>串口采集</strong>
+        <em>打开页面就会载入最近的记录</em>
+      </div>
+    </div>
+    <div class="modes" role="tablist">
+      <button type="button" data-mode="terminal" class="on">终端</button>
+      <button type="button" data-mode="log">日志</button>
+      <button type="button" data-mode="hex">Hex</button>
+    </div>
+  </header>
+
+  <section class="toolbar">
+    <label class="field grow">
+      <span>串口</span>
+      <input id="device" list="port-list" spellcheck="false" autocomplete="off" placeholder="/dev/ttyUSB0">
+      <datalist id="port-list"></datalist>
+    </label>
+    <button id="refresh" type="button" title="重新扫描串口">刷新</button>
+    <label class="field">
+      <span>波特率</span>
+      <input id="baud" list="baud-list" inputmode="numeric" value="115200" autocomplete="off">
+      <datalist id="baud-list">
+        <option value="9600"></option>
+        <option value="19200"></option>
+        <option value="38400"></option>
+        <option value="57600"></option>
+        <option value="115200"></option>
+        <option value="230400"></option>
+        <option value="460800"></option>
+        <option value="921600"></option>
+        <option value="1000000"></option>
+        <option value="1500000"></option>
+        <option value="2000000"></option>
+        <option value="3000000"></option>
+      </datalist>
+    </label>
+    <label class="field">
+      <span>数据位</span>
+      <select id="bits">
+        <option>8</option>
+        <option>7</option>
+        <option>6</option>
+        <option>5</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>校验</span>
+      <select id="parity">
+        <option value="none">无</option>
+        <option value="even">偶</option>
+        <option value="odd">奇</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>停止位</span>
+      <select id="stop">
+        <option value="1">1</option>
+        <option value="2">2</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>流控</span>
+      <select id="flow">
+        <option value="none">无</option>
+        <option value="hardware">硬件</option>
+        <option value="software">软件</option>
+      </select>
+    </label>
+    <label class="check" title="默认拉低，避免部分板卡一打开串口就复位">
+      <input id="dtr" type="checkbox"> DTR
+    </label>
+    <label class="check" title="默认拉低">
+      <input id="rts" type="checkbox"> RTS
+    </label>
+    <label class="field">
+      <span>记录</span>
+      <select id="session">
+        <option value="latest">最近 / 当前</option>
+      </select>
+    </label>
+    <button id="open" class="primary" type="button">打开</button>
+    <button id="close" type="button">关闭</button>
+  </section>
+
+  <section class="status">
+    <span id="dot" class="dot"></span>
+    <span id="status-text">正在连接…</span>
+    <span id="counters"></span>
+    <span id="note"></span>
+    <span class="spacer"></span>
+    <label class="check"><input id="show-tx" type="checkbox"> 终端显示发送</label>
+    <button id="clear" type="button" title="只清终端画面，不删数据库">清屏</button>
+    <button id="download" type="button">下载日志</button>
+  </section>
+
+  <div id="stage">
+    <div id="term"></div>
+    <pre id="log-view" class="alt hidden"></pre>
+    <pre id="hex-view" class="alt hidden"></pre>
+    <div id="empty" class="empty">正在载入最近的记录…</div>
+  </div>
+
+  <footer>
+    <select id="eol" title="这一行末尾追加的换行。终端里的回车仍由终端自己发出 CR">
+      <option value="cr" selected>CR</option>
+      <option value="lf">LF</option>
+      <option value="crlf">CRLF</option>
+    </select>
+    <input id="line" placeholder="发送一行" autocomplete="off" spellcheck="false">
+    <button id="send" type="button">发送</button>
+    <span class="hint">点进终端后按键直接发到串口</span>
+  </footer>
+
+  <script src="/vendor/xterm.min.js"></script>
+  <script src="/vendor/addon-fit.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1010 @@
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::app::{App, Backlog, BacklogTarget};
+use crate::bus::{ChunkMsg, LiveEvent, SessionNote};
+use crate::config::PortConfig;
+use crate::db::{ChunkRow, LineRow, SessionRow};
+use crate::linebuf::Dir;
+use crate::timeutil::format_local_ns;
+
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(css))
+        .route("/app.js", get(js))
+        .route("/vendor/xterm.css", get(xterm_css))
+        .route("/vendor/xterm.min.js", get(xterm_js))
+        .route("/vendor/addon-fit.min.js", get(fit_js))
+        .route("/api/health", get(health))
+        .route("/api/ports", get(ports))
+        .route(
+            "/api/session",
+            get(get_session).post(open_session).delete(close_session),
+        )
+        .route("/api/write", axum::routing::post(write_bytes))
+        .route("/api/sessions", get(sessions))
+        .route("/api/sessions/:id/log.txt", get(log_txt))
+        .route("/api/chunks", get(chunks))
+        .route("/api/lines", get(lines))
+        .route("/ws", get(ws))
+        .with_state(app)
+}
+
+fn page(body: &'static str, content_type: &'static str) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+}
+
+async fn index() -> impl IntoResponse {
+    page(
+        include_str!("../web/index.html"),
+        "text/html; charset=utf-8",
+    )
+}
+async fn css() -> impl IntoResponse {
+    page(include_str!("../web/style.css"), "text/css; charset=utf-8")
+}
+async fn js() -> impl IntoResponse {
+    page(
+        include_str!("../web/app.js"),
+        "text/javascript; charset=utf-8",
+    )
+}
+async fn xterm_css() -> impl IntoResponse {
+    page(
+        include_str!("../web/vendor/xterm.css"),
+        "text/css; charset=utf-8",
+    )
+}
+async fn xterm_js() -> impl IntoResponse {
+    page(
+        include_str!("../web/vendor/xterm.min.js"),
+        "text/javascript; charset=utf-8",
+    )
+}
+async fn fit_js() -> impl IntoResponse {
+    page(
+        include_str!("../web/vendor/addon-fit.min.js"),
+        "text/javascript; charset=utf-8",
+    )
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn ports(State(app): State<App>) -> Json<Value> {
+    let active = app.active_device();
+    let mut listed = crate::ports::list_ports();
+    if let Some(device) = &active {
+        if let Some(port) = listed.iter_mut().find(|port| port.path == *device) {
+            port.label = format!("{}  · 使用中", port.label);
+        } else {
+            listed.insert(
+                0,
+                crate::ports::PortInfo {
+                    path: device.clone(),
+                    label: format!("{device}  · 当前"),
+                },
+            );
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "ports": listed.into_iter().map(|port| json!({
+            "path": port.path,
+            "label": port.label,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn get_session(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    let status = blocking(move || {
+        app2.status()
+            .map_err(|err| ApiError::internal(err.to_string()))
+    })
+    .await?;
+    let session = status.session.as_ref().map(|row| {
+        session_json(
+            row,
+            true,
+            status.rx_bytes,
+            status.tx_bytes,
+            status.last_rx_wall_ns,
+        )
+    });
+    Ok(Json(json!({
+        "ok": true,
+        "active": status.active,
+        "error": status.error,
+        "session": session,
+        "latest_id": status.latest_id,
+    })))
+}
+
+async fn open_session(
+    State(app): State<App>,
+    Json(body): Json<OpenBody>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = body.into_config()?;
+    let app2 = app.clone();
+    let session = blocking(move || app2.open(cfg).map_err(ApiError::bad)).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "session": session_json(&session, true, 0, 0, None),
+    })))
+}
+
+async fn close_session(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    blocking(move || app2.close().map_err(ApiError::bad)).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn write_bytes(
+    State(app): State<App>,
+    Json(body): Json<WriteBody>,
+) -> Result<Json<Value>, ApiError> {
+    let data = body.decode()?;
+    let source = body.source.unwrap_or_else(|| "api".into());
+    let bytes = app.write(&data, &source).map_err(|message| {
+        if message.contains("未打开") {
+            ApiError::conflict(message)
+        } else {
+            ApiError::bad(message)
+        }
+    })?;
+    Ok(Json(json!({"ok": true, "bytes": bytes})))
+}
+
+async fn sessions(
+    State(app): State<App>,
+    Query(query): Query<LimitQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let app2 = app.clone();
+    let (active_id, rows) = blocking(move || {
+        let status = app2
+            .status()
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let rows = app2
+            .db()
+            .list_sessions(limit)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok((status.session.map(|row| row.id), rows))
+    })
+    .await?;
+    let sessions = rows
+        .iter()
+        .map(|row| {
+            session_json(
+                row,
+                active_id == Some(row.id),
+                row.rx_bytes.max(0) as u64,
+                row.tx_bytes.max(0) as u64,
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"ok": true, "sessions": sessions})))
+}
+
+async fn chunks(
+    State(app): State<App>,
+    Query(query): Query<ChunkQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    let window = blocking(move || load_chunks(&app2, &query)).await?;
+    Ok(Json(window))
+}
+
+async fn lines(
+    State(app): State<App>,
+    Query(query): Query<LineQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    let payload = blocking(move || load_lines(&app2, &query)).await?;
+    Ok(Json(payload))
+}
+
+async fn log_txt(State(app): State<App>, Path(id): Path<i64>) -> Result<Response, ApiError> {
+    let app2 = app.clone();
+    let text = blocking(move || render_log(&app2, id)).await?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"uart-session-{id}.log\""),
+        )
+        .body(Body::from(text))
+        .map_err(|err| ApiError::internal(err.to_string()))
+}
+
+async fn ws(State(app): State<App>, upgrade: WebSocketUpgrade) -> impl IntoResponse {
+    upgrade
+        .max_message_size(16 * 1024 * 1024)
+        .max_frame_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, app))
+}
+
+async fn handle_socket(mut socket: WebSocket, app: App) {
+    let mut live: Option<broadcast::Receiver<LiveEvent>> = None;
+    let mut sub: Option<Sub> = None;
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if handle_text(&app, &mut socket, &mut live, &mut sub, &text).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Binary(data))) => {
+                        if let Err(message) = app.write(&data, "web") {
+                            if socket.send(Message::Text(error_text(&message))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {}
+                }
+            }
+            ev = wait_live(&mut live) => {
+                match ev {
+                    Ok(event) => {
+                        if forward(&mut socket, &mut sub, event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(current) = sub.as_ref() else { continue; };
+                        let session_id = current.session_id;
+                        if send_backlog(
+                            &app,
+                            &mut socket,
+                            &mut live,
+                            &mut sub,
+                            BacklogTarget::Session(session_id),
+                            crate::db::DEFAULT_TAIL_BYTES,
+                        ).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+struct Sub {
+    session_id: i64,
+    last_chunk_id: i64,
+    last_line_id: i64,
+}
+
+async fn wait_live(
+    live: &mut Option<broadcast::Receiver<LiveEvent>>,
+) -> Result<LiveEvent, broadcast::error::RecvError> {
+    match live.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_text(
+    app: &App,
+    socket: &mut WebSocket,
+    live: &mut Option<broadcast::Receiver<LiveEvent>>,
+    sub: &mut Option<Sub>,
+    text: &str,
+) -> Result<(), ()> {
+    let msg: ClientMsg = match serde_json::from_str(text) {
+        Ok(msg) => msg,
+        Err(_) => {
+            socket
+                .send(Message::Text(error_text("无法解析消息")))
+                .await
+                .map_err(|_| ())?;
+            return Ok(());
+        }
+    };
+    let max_bytes = msg.max_bytes.unwrap_or(crate::db::DEFAULT_TAIL_BYTES);
+    match msg.t.as_str() {
+        "ping" => {
+            socket
+                .send(Message::Text(r#"{"t":"pong"}"#.into()))
+                .await
+                .map_err(|_| ())?;
+        }
+        "subscribe_latest" => {
+            send_backlog(app, socket, live, sub, BacklogTarget::Latest, max_bytes).await?;
+        }
+        "subscribe" => {
+            let Some(session_id) = msg.session_id else {
+                socket
+                    .send(Message::Text(error_text("缺少 session_id")))
+                    .await
+                    .map_err(|_| ())?;
+                return Ok(());
+            };
+            send_backlog(
+                app,
+                socket,
+                live,
+                sub,
+                BacklogTarget::Session(session_id),
+                max_bytes,
+            )
+            .await?;
+        }
+        "write_text" => {
+            let data = msg.text.unwrap_or_default().into_bytes();
+            if let Err(message) = app.write(&data, "web") {
+                socket
+                    .send(Message::Text(error_text(&message)))
+                    .await
+                    .map_err(|_| ())?;
+            }
+        }
+        "write_b64" => match decode_b64(msg.b64.as_deref().unwrap_or("")) {
+            Ok(data) => {
+                if let Err(message) = app.write(&data, "web") {
+                    socket
+                        .send(Message::Text(error_text(&message)))
+                        .await
+                        .map_err(|_| ())?;
+                }
+            }
+            Err(message) => {
+                socket
+                    .send(Message::Text(error_text(&message)))
+                    .await
+                    .map_err(|_| ())?;
+            }
+        },
+        other => {
+            socket
+                .send(Message::Text(error_text(&format!("未知消息: {other}"))))
+                .await
+                .map_err(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_backlog(
+    app: &App,
+    socket: &mut WebSocket,
+    live: &mut Option<broadcast::Receiver<LiveEvent>>,
+    sub: &mut Option<Sub>,
+    target: BacklogTarget,
+    max_bytes: usize,
+) -> Result<(), ()> {
+    let rx = app.subscribe();
+    let app2 = app.clone();
+    let loaded =
+        match tokio::task::spawn_blocking(move || app2.load_backlog(target, max_bytes)).await {
+            Ok(Ok(backlog)) => backlog,
+            Ok(Err(err)) => {
+                socket
+                    .send(Message::Text(error_text(&err.to_string())))
+                    .await
+                    .map_err(|_| ())?;
+                return Ok(());
+            }
+            Err(_) => return Err(()),
+        };
+    let payload = serde_json::to_string(&backlog_json(&loaded)).map_err(|_| ())?;
+    socket.send(Message::Text(payload)).await.map_err(|_| ())?;
+    if let Some(session) = &loaded.session {
+        let last_chunk_id = loaded.chunks.last().map(|chunk| chunk.id).unwrap_or(0);
+        let last_line_id = loaded.lines.last().map(|line| line.id).unwrap_or(0);
+        *sub = Some(Sub {
+            session_id: session.id,
+            last_chunk_id,
+            last_line_id,
+        });
+    } else {
+        *sub = None;
+    }
+    *live = Some(rx);
+    Ok(())
+}
+
+async fn forward(
+    socket: &mut WebSocket,
+    sub: &mut Option<Sub>,
+    event: LiveEvent,
+) -> Result<(), ()> {
+    match event {
+        LiveEvent::Session(note) => {
+            socket
+                .send(Message::Text(session_event_json(&note)))
+                .await
+                .map_err(|_| ())?;
+        }
+        LiveEvent::Chunk(chunk) => {
+            let Some(current) = sub.as_mut() else {
+                return Ok(());
+            };
+            if chunk.session_id != current.session_id || chunk.id <= current.last_chunk_id {
+                return Ok(());
+            }
+            current.last_chunk_id = chunk.id;
+            socket
+                .send(Message::Text(chunk_event_json(&chunk)))
+                .await
+                .map_err(|_| ())?;
+        }
+        LiveEvent::Lines(lines) => {
+            let Some(current) = sub.as_mut() else {
+                return Ok(());
+            };
+            if lines.session_id != current.session_id {
+                return Ok(());
+            }
+            let fresh: Vec<&LineRow> = lines
+                .lines
+                .iter()
+                .filter(|line| line.id > current.last_line_id)
+                .collect();
+            if fresh.is_empty() {
+                return Ok(());
+            }
+            if let Some(last) = fresh.last() {
+                current.last_line_id = last.id;
+            }
+            socket
+                .send(Message::Text(lines_event_json(lines.session_id, &fresh)))
+                .await
+                .map_err(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+fn load_chunks(app: &App, query: &ChunkQuery) -> Result<Value, ApiError> {
+    let db = app.db();
+    if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
+        let from_ns = parse_ns(from_ns)?;
+        let to_ns = parse_ns(to_ns)?;
+        let rows = db
+            .chunks_time(query.session_id, from_ns, to_ns, 5000)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        return Ok(json!({
+            "ok": true,
+            "session_id": query.session_id,
+            "truncated": rows.len() == 5000,
+            "base_offset": 0,
+            "chunks": rows.iter().map(chunk_json).collect::<Vec<_>>(),
+        }));
+    }
+    let window = db
+        .tail_chunks(
+            query.session_id,
+            crate::db::clamp_tail_bytes(query.max_bytes),
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "session_id": query.session_id,
+        "truncated": window.truncated,
+        "base_offset": window.base_offset,
+        "chunks": window.chunks.iter().map(chunk_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
+    let db = app.db();
+    let limit = query.limit.unwrap_or(crate::db::TAIL_LINES).clamp(1, 5000);
+    let rows = if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
+        db.lines_overlapping(
+            query.session_id,
+            parse_ns(from_ns)?,
+            parse_ns(to_ns)?,
+            limit,
+        )
+    } else {
+        db.lines_tail(query.session_id, limit)
+    }
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "session_id": query.session_id,
+        "lines": rows.iter().map(line_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn render_log(app: &App, id: i64) -> Result<String, ApiError> {
+    let db = app.db();
+    let Some(session) = db
+        .session(id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+    else {
+        return Err(ApiError::bad(format!("会话 {id} 不存在")));
+    };
+    let lines = db
+        .all_lines(id)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut out = String::new();
+    out.push_str(&format!("# uart-daemon session {id}\n"));
+    out.push_str(&format!("# device: {}\n", session.device));
+    out.push_str(&format!(
+        "# frame: {} {} flow={} dtr={} rts={}\n",
+        session.baud,
+        session.frame(),
+        session.flow,
+        session.dtr as u8,
+        session.rts as u8,
+    ));
+    out.push_str(&format!(
+        "# started: {}  wall_ns={}  mono_ns={}\n",
+        format_local_ns(session.started_wall_ns),
+        session.started_wall_ns,
+        session.started_mono_ns,
+    ));
+    match (session.ended_wall_ns, session.ended_mono_ns) {
+        (Some(wall), Some(mono)) => {
+            out.push_str(&format!(
+                "# ended: {}  wall_ns={wall}  mono_ns={mono}\n",
+                format_local_ns(wall)
+            ));
+        }
+        _ => out.push_str("# ended: (仍在记录或未正常结束)\n"),
+    }
+    out.push_str(
+        "# 顺序以 chunk id / 行 id 为准。wall 是墙上时钟，可能被 NTP 改写；mono 用来量间隔。\n",
+    );
+    out.push_str("# 行文本是有损 UTF-8。原始字节在 chunks，内容区间是 [start_off, end_off)，不含换行字节。\n");
+    out.push_str("# 格式：[本地时间] DIR start_chunk:start_off..end_chunk:end_off text\n");
+    out.push_str("# DIR 带 * 表示没等到换行就被切开。\n");
+    for line in lines {
+        let mark = if line.broken { "*" } else { "" };
+        let dir = match line.dir {
+            Dir::Rx => "RX",
+            Dir::Tx => "TX",
+        };
+        out.push_str(&format!(
+            "[{}] {dir}{mark} {}:{}..{}:{} {}\n",
+            format_local_ns(line.start_wall_ns),
+            line.start_chunk_id,
+            line.start_off,
+            line.end_chunk_id,
+            line.end_off,
+            one_line(&line.text),
+        ));
+    }
+    Ok(out)
+}
+
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\n' | '\r' => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn session_json(
+    row: &SessionRow,
+    active: bool,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    last_rx_wall_ns: Option<i64>,
+) -> Value {
+    json!({
+        "id": row.id,
+        "device": row.device,
+        "baud": row.baud,
+        "data_bits": row.data_bits,
+        "parity": row.parity,
+        "stop_bits": row.stop_bits,
+        "flow": row.flow,
+        "dtr": row.dtr,
+        "rts": row.rts,
+        "frame": row.frame(),
+        "started_wall_ns": row.started_wall_ns.to_string(),
+        "started_mono_ns": row.started_mono_ns.to_string(),
+        "ended_wall_ns": row.ended_wall_ns.map(|v| v.to_string()),
+        "ended_mono_ns": row.ended_mono_ns.map(|v| v.to_string()),
+        "rx_bytes": rx_bytes,
+        "tx_bytes": tx_bytes,
+        "active": active,
+        "last_rx_wall_ns": last_rx_wall_ns.map(|v| v.to_string()),
+    })
+}
+
+fn chunk_json(row: &ChunkRow) -> Value {
+    json!({
+        "id": row.id,
+        "session_id": row.session_id,
+        "dir": row.dir.as_str(),
+        "ts_wall_ns": row.ts_wall_ns.to_string(),
+        "ts_mono_ns": row.ts_mono_ns.to_string(),
+        "len": row.data.len(),
+        "b64": base64::engine::general_purpose::STANDARD.encode(&row.data),
+        "source": row.source,
+    })
+}
+
+fn line_json(row: &LineRow) -> Value {
+    json!({
+        "id": row.id,
+        "session_id": row.session_id,
+        "dir": row.dir.as_str(),
+        "text": row.text,
+        "start_wall_ns": row.start_wall_ns.to_string(),
+        "end_wall_ns": row.end_wall_ns.to_string(),
+        "start_mono_ns": row.start_mono_ns.to_string(),
+        "end_mono_ns": row.end_mono_ns.to_string(),
+        "start_chunk_id": row.start_chunk_id,
+        "end_chunk_id": row.end_chunk_id,
+        "start_off": row.start_off,
+        "end_off": row.end_off,
+        "break_chunk_id": row.break_chunk_id,
+        "break_off": row.break_off,
+        "broken": row.broken,
+    })
+}
+
+fn backlog_json(backlog: &Backlog) -> Value {
+    let session = backlog.session.as_ref().map(|row| {
+        session_json(
+            row,
+            backlog.active_session_id == Some(row.id),
+            backlog.rx_bytes,
+            backlog.tx_bytes,
+            backlog.last_rx_wall_ns,
+        )
+    });
+    json!({
+        "t": "backlog",
+        "reset": true,
+        "active_session_id": backlog.active_session_id,
+        "session": session,
+        "truncated": backlog.truncated,
+        "base_offset": backlog.base_offset,
+        "chunks": backlog.chunks.iter().map(chunk_json).collect::<Vec<_>>(),
+        "lines": backlog.lines.iter().map(line_json).collect::<Vec<_>>(),
+    })
+}
+
+fn chunk_event_json(chunk: &ChunkMsg) -> String {
+    json!({
+        "t": "chunk",
+        "id": chunk.id,
+        "session_id": chunk.session_id,
+        "dir": chunk.dir.as_str(),
+        "ts_wall_ns": chunk.ts_wall_ns.to_string(),
+        "ts_mono_ns": chunk.ts_mono_ns.to_string(),
+        "len": chunk.data.len(),
+        "b64": base64::engine::general_purpose::STANDARD.encode(chunk.data.as_ref()),
+        "source": chunk.source.as_deref(),
+    })
+    .to_string()
+}
+
+fn lines_event_json(session_id: i64, lines: &[&LineRow]) -> String {
+    json!({
+        "t": "lines",
+        "session_id": session_id,
+        "lines": lines.iter().copied().map(line_json).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+fn session_event_json(note: &SessionNote) -> String {
+    let session = note.session.as_ref().map(|row| {
+        session_json(
+            row,
+            note.active,
+            row.rx_bytes.max(0) as u64,
+            row.tx_bytes.max(0) as u64,
+            None,
+        )
+    });
+    json!({
+        "t": "session",
+        "active": note.active,
+        "error": note.error,
+        "session": session,
+    })
+    .to_string()
+}
+
+fn error_text(message: &str) -> String {
+    json!({"t": "error", "message": message}).to_string()
+}
+
+fn parse_ns(value: &str) -> Result<i64, ApiError> {
+    value
+        .parse()
+        .map_err(|_| ApiError::bad(format!("时间戳无效: {value}")))
+}
+
+fn decode_b64(value: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(value.trim())
+        .map_err(|_| "base64 无效".to_string())
+}
+
+#[derive(Deserialize)]
+struct OpenBody {
+    device: String,
+    #[serde(default = "default_baud")]
+    baud: u32,
+    #[serde(default = "default_bits")]
+    data_bits: u8,
+    #[serde(default = "default_parity")]
+    parity: String,
+    #[serde(default = "default_stop")]
+    stop_bits: String,
+    #[serde(default = "default_flow")]
+    flow: String,
+    #[serde(default)]
+    dtr: bool,
+    #[serde(default)]
+    rts: bool,
+    #[serde(default = "default_true")]
+    exclusive: bool,
+}
+
+impl OpenBody {
+    fn into_config(self) -> Result<PortConfig, ApiError> {
+        let cfg = PortConfig {
+            device: self.device,
+            baud: self.baud,
+            data_bits: self.data_bits,
+            parity: self.parity,
+            stop_bits: self.stop_bits,
+            flow: self.flow,
+            dtr: self.dtr,
+            rts: self.rts,
+            exclusive: self.exclusive,
+        };
+        cfg.validate().map_err(ApiError::bad)?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Deserialize)]
+struct WriteBody {
+    text: Option<String>,
+    b64: Option<String>,
+    source: Option<String>,
+}
+
+impl WriteBody {
+    fn decode(&self) -> Result<Vec<u8>, ApiError> {
+        match (&self.text, &self.b64) {
+            (Some(_), Some(_)) => Err(ApiError::bad("text 和 b64 只能填一个")),
+            (Some(text), None) => Ok(text.as_bytes().to_vec()),
+            (None, Some(b64)) => decode_b64(b64).map_err(ApiError::bad),
+            (None, None) => Err(ApiError::bad("需要 text 或 b64")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClientMsg {
+    t: String,
+    session_id: Option<i64>,
+    max_bytes: Option<usize>,
+    text: Option<String>,
+    b64: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LimitQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ChunkQuery {
+    session_id: i64,
+    max_bytes: Option<usize>,
+    from_ns: Option<String>,
+    to_ns: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LineQuery {
+    session_id: i64,
+    limit: Option<usize>,
+    from_ns: Option<String>,
+    to_ns: Option<String>,
+}
+
+fn default_baud() -> u32 {
+    115200
+}
+fn default_bits() -> u8 {
+    8
+}
+fn default_parity() -> String {
+    "none".into()
+}
+fn default_stop() -> String {
+    "1".into()
+}
+fn default_flow() -> String {
+    "none".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({"ok": false, "error": self.message})),
+        )
+            .into_response()
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(result) => result,
+        Err(err) => Err(ApiError::internal(err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::temp_db;
+    use crate::linebuf::{Dir, LineAssembler};
+    use crate::timeutil::Stamp;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn page_and_history_roundtrip() {
+        let tmp = temp_db();
+        let session = tmp
+            .db
+            .insert_session(
+                &PortConfig {
+                    device: "/dev/ttyUSB0".into(),
+                    baud: 115200,
+                    data_bits: 8,
+                    parity: "none".into(),
+                    stop_bits: "1".into(),
+                    flow: "none".into(),
+                    dtr: false,
+                    rts: false,
+                    exclusive: true,
+                },
+                Stamp {
+                    wall_ns: 1_700_000_000_000_000_000,
+                    mono_ns: 10,
+                },
+            )
+            .unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        tmp.db
+            .commit_chunk(
+                session.id,
+                Dir::Rx,
+                Stamp {
+                    wall_ns: 1_700_000_000_123_456_789,
+                    mono_ns: 20,
+                },
+                b"hi\n",
+                None,
+                &mut asm,
+            )
+            .unwrap();
+        let app = App::new(Arc::clone(&tmp.db));
+        let response = router(app.clone())
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 2_000_000).await.unwrap();
+        let html = String::from_utf8(html.to_vec()).unwrap();
+        assert!(html.contains("终端"));
+        assert!(html.contains("/vendor/xterm.min.js"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(app))
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"t":"subscribe_latest"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let message = socket.next().await.unwrap().unwrap();
+        let text = message.into_text().unwrap();
+        let payload: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(payload["t"], "backlog");
+        assert_eq!(payload["session"]["id"], session.id);
+        let b64 = payload["chunks"][0]["b64"].as_str().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(bytes, b"hi\n");
+        assert_eq!(payload["lines"][0]["text"], "hi");
+        assert_eq!(payload["lines"][0]["start_wall_ns"], "1700000000123456789");
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+}
