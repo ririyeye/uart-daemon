@@ -524,8 +524,15 @@ function pauseWindow() {
 
 function devKey(path) {
   if (!path) return "";
+  const com = comName(path);
+  if (com) return "com:" + com;
   const parts = String(path).split("/").filter(Boolean);
-  return parts[parts.length - 1] || "";
+  return "path:" + (parts[parts.length - 1] || "");
+}
+
+function comName(path) {
+  const match = /^(?:\\\\\.\\)?(COM[0-9]+)$/i.exec(path);
+  return match ? match[1].toUpperCase() : "";
 }
 
 function renderLog(options) {
@@ -711,7 +718,11 @@ function fillPorts(ports) {
     opt.textContent = port.label || port.name;
     deviceSel.appendChild(opt);
   }
-  const match = ports.find((port) => port.path === wanted || wanted.endsWith("/" + port.name));
+  const match = ports.find((port) => {
+    if (port.path === wanted) return true;
+    const com = comName(port.path);
+    return com ? com === comName(wanted) : wanted.endsWith("/" + port.name);
+  });
   deviceSel.value = match ? match.path : ports[0].path;
   preferredDevice = deviceSel.value;
 }

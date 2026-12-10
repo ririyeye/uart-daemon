@@ -20,6 +20,10 @@ impl PortConfig {
         {
             return Err("串口路径无效".into());
         }
+        #[cfg(windows)]
+        if !self.exclusive {
+            return Err("Windows COM 串口只支持独占打开，不支持共享模式".into());
+        }
         if self.baud == 0 || self.baud > 12_000_000 {
             return Err("波特率超出范围".into());
         }
@@ -68,5 +72,12 @@ mod tests {
         cfg = ok();
         cfg.stop_bits = "1.5".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn shared_access_is_unix_only() {
+        let mut cfg = ok();
+        cfg.exclusive = false;
+        assert_eq!(cfg.validate().is_ok(), cfg!(unix));
     }
 }

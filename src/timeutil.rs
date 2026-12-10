@@ -24,6 +24,7 @@ pub fn wall_now() -> i64 {
     }
 }
 
+#[cfg(unix)]
 pub fn mono_now() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -33,9 +34,30 @@ pub fn mono_now() -> i64 {
     if rc != 0 {
         return 0;
     }
-    ts.tv_sec
+    (ts.tv_sec as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(ts.tv_nsec as i64)
+}
+
+#[cfg(windows)]
+pub fn mono_now() -> i64 {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+
+    // 与 Unix CLOCK_MONOTONIC 一样，重启 daemon 不会重置时基。
+    static HZ: OnceLock<i64> = OnceLock::new();
+    let hz = *HZ.get_or_init(|| {
+        let mut hz = 0;
+        unsafe { QueryPerformanceFrequency(&mut hz) };
+        hz
+    });
+    let mut ticks = 0;
+    if hz <= 0 || unsafe { QueryPerformanceCounter(&mut ticks) } == 0 {
+        return 0;
+    }
+    ((ticks as i128 * 1_000_000_000) / hz as i128).min(i64::MAX as i128) as i64
 }
 
 pub fn format_local_ns(ns: i64) -> String {

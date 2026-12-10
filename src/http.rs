@@ -13,9 +13,16 @@ use tokio::sync::broadcast;
 use crate::app::{App, Backlog, BacklogTarget};
 use crate::bus::{ChunkMsg, LiveEvent, SessionNote};
 use crate::config::PortConfig;
-use crate::db::{ChunkRow, LineRow, SessionRow};
+use crate::db::{ChunkRow, LineRow, SavedPort, SessionRow};
 use crate::linebuf::Dir;
+use crate::ports::{normalize_device, same_device, PortInfo};
 use crate::timeutil::format_local_ns;
+
+const LLM_DEFAULT_DEVICE: &str = if cfg!(windows) {
+    "COM1"
+} else {
+    "/dev/ttyUSB0"
+};
 
 pub fn router(app: App) -> Router {
     Router::new()
@@ -99,32 +106,37 @@ async fn health() -> Json<Value> {
     }))
 }
 
-async fn ports(State(app): State<App>) -> Json<Value> {
-    let active = app.active_device();
-    let mut listed = crate::ports::list_ports();
-    if let Some(device) = &active {
-        let real = std::fs::canonicalize(device)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| device.clone());
+async fn ports(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let listed = crate::ports::list_ports();
+        let active = app.active_device();
+        let saved = app.db().list_saved_ports().unwrap_or_default();
+        Ok(Json(port_list(listed, active.as_deref(), &saved)))
+    })
+    .await
+}
+
+fn port_list(mut listed: Vec<PortInfo>, active: Option<&str>, saved: &[SavedPort]) -> Value {
+    if let Some(device) = active {
+        let real = crate::ports::resolved_device(device);
         if let Some(port) = listed
             .iter_mut()
-            .find(|port| port.path == real || port.path == *device)
+            .find(|port| port.path == real || port.path == device)
         {
             port.label = format!("{}  · 使用中", port.name);
         } else {
             let name = crate::ports::display_name(device);
             listed.insert(
                 0,
-                crate::ports::PortInfo {
+                PortInfo {
                     name: name.clone(),
-                    path: device.clone(),
+                    path: normalize_device(device),
                     label: format!("{name}  · 当前"),
                 },
             );
         }
     }
-    let saved = app.db().list_saved_ports().unwrap_or_default();
-    Json(json!({
+    json!({
         "ok": true,
         "ports": listed.into_iter().map(|port| {
             let mut item = json!({
@@ -132,9 +144,7 @@ async fn ports(State(app): State<App>) -> Json<Value> {
                 "path": port.path,
                 "label": port.label,
             });
-            if let Some(row) = saved.iter().find(|row| {
-                row.device == port.path || crate::ports::short_name(&row.device) == port.name
-            }) {
+            if let Some(row) = saved.iter().find(|row| same_device(&row.device, &port.path)) {
                 item["baud"] = json!(row.baud);
                 item["data_bits"] = json!(row.data_bits);
                 item["parity"] = json!(row.parity);
@@ -145,7 +155,7 @@ async fn ports(State(app): State<App>) -> Json<Value> {
             }
             item
         }).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 async fn get_session(State(app): State<App>) -> Result<Json<Value>, ApiError> {
@@ -403,7 +413,7 @@ async fn handle_text(
                 socket,
                 live,
                 sub,
-                request(BacklogTarget::Device(device)),
+                request(BacklogTarget::Device(normalize_device(&device))),
             )
             .await?;
         }
@@ -634,11 +644,11 @@ fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
 async fn llm_help() -> Json<Value> {
     Json(json!({
         "ok": true,
-        "summary": "控制本机串口。调试口默认 /dev/ttyUSB0，115200 8N1，DTR/RTS 拉低。发送命令默认在末尾补 CR。",
+        "summary": format!("控制本机串口。调试口默认 {LLM_DEFAULT_DEVICE}，115200 8N1，DTR/RTS 拉低。发送命令默认在末尾补 CR。"),
         "commands": [
             {"method": "GET", "path": "/api/llm/status", "use": "串口是否打开、当前会话、收发字节"},
             {"method": "GET", "path": "/api/llm/ports", "use": "现在能看到的串口"},
-            {"method": "POST", "path": "/api/llm/start", "body": {"device": "/dev/ttyUSB0", "baud": 115200}, "use": "打开串口并开始记录。不填 device 时用 /dev/ttyUSB0"},
+            {"method": "POST", "path": "/api/llm/start", "body": {"device": LLM_DEFAULT_DEVICE, "baud": 115200}, "use": format!("打开串口并开始记录。不填 device 时用 {LLM_DEFAULT_DEVICE}")},
             {"method": "POST", "path": "/api/llm/stop", "use": "关闭串口，停止记录"},
             {"method": "POST", "path": "/api/llm/send", "body": {"command": "ll", "wait_ms": 800, "n": 40}, "use": "发送一条命令。默认补 CR，等一小段时间后把新出现的行一起返回"},
             {"method": "GET", "path": "/api/llm/lines?n=50", "use": "这块串口最新的 n 行文本"},
@@ -659,26 +669,8 @@ async fn llm_start(
 ) -> Result<Json<Value>, ApiError> {
     let device = body
         .device
-        .clone()
         .filter(|device| !device.trim().is_empty())
-        .unwrap_or_else(|| "/dev/ttyUSB0".into());
-    let baud = body.baud;
-    let app2 = app.clone();
-    let device_for_check = device.clone();
-    let already = blocking(move || {
-        let status = app2
-            .status()
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let same = status.active
-            && status.session.as_ref().is_some_and(|row| {
-                same_port(&row.device, &device_for_check) && row.baud == baud as i64
-            });
-        Ok(same)
-    })
-    .await?;
-    if already {
-        return llm_status(State(app)).await;
-    }
+        .unwrap_or_else(|| LLM_DEFAULT_DEVICE.into());
     let cfg = OpenBody {
         device,
         baud: body.baud,
@@ -691,6 +683,23 @@ async fn llm_start(
         exclusive: body.exclusive,
     }
     .into_config()?;
+    let baud = cfg.baud;
+    let app2 = app.clone();
+    let device_for_check = cfg.device.clone();
+    let already = blocking(move || {
+        let status = app2
+            .status()
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let same = status.active
+            && status.session.as_ref().is_some_and(|row| {
+                same_device(&row.device, &device_for_check) && row.baud == baud as i64
+            });
+        Ok(same)
+    })
+    .await?;
+    if already {
+        return llm_status(State(app)).await;
+    }
     let app2 = app.clone();
     blocking(move || app2.open(cfg).map(|_| ()).map_err(ApiError::bad)).await?;
     llm_status(State(app)).await
@@ -866,10 +875,11 @@ fn llm_target(
         });
     }
     if let Some(device) = device.filter(|value| !value.trim().is_empty()) {
+        let device = normalize_device(&device);
         let active = status
             .session
             .as_ref()
-            .is_some_and(|row| same_port(&row.device, &device));
+            .is_some_and(|row| same_device(&row.device, &device));
         let session = if active {
             status.session.clone()
         } else {
@@ -917,19 +927,10 @@ fn llm_target(
         }
     }
     Ok(LlmFocus {
-        device: "/dev/ttyUSB0".into(),
+        device: LLM_DEFAULT_DEVICE.into(),
         session: None,
         active: false,
     })
-}
-
-fn same_port(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    let left = crate::ports::short_name(left);
-    let right = crate::ports::short_name(right);
-    !left.is_empty() && left == right
 }
 
 fn llm_line_page(target: &LlmFocus, rows: Vec<LineRow>, has_more: bool) -> Value {
@@ -1427,10 +1428,46 @@ mod tests {
     use axum::body::to_bytes;
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};
-    use serialport::SerialPort;
-    use std::io::Read;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    #[cfg(windows)]
+    #[test]
+    fn port_list_marks_com_alias_and_uses_its_latest_settings() {
+        let tmp = temp_db();
+        for (i, (device, baud)) in [
+            ("com10", 9600),
+            (r"\\.\COm10", 115200),
+            ("/dev/COM10", 57600),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body: OpenBody =
+                serde_json::from_value(json!({"device": device, "baud": baud})).unwrap();
+            tmp.db
+                .save_last_port(
+                    &body.into_config().unwrap(),
+                    Stamp {
+                        wall_ns: i as i64,
+                        mono_ns: i as i64,
+                    },
+                )
+                .unwrap();
+        }
+        let listed = vec![PortInfo {
+            name: "COM10".into(),
+            path: "COM10".into(),
+            label: "COM10".into(),
+        }];
+        let saved = tmp.db.list_saved_ports().unwrap();
+        let body = port_list(listed, Some(r"\\.\com10"), &saved);
+        assert_eq!(body["ports"].as_array().unwrap().len(), 1);
+        let item = &body["ports"][0];
+        assert_eq!(item["path"], "COM10");
+        assert_eq!(item["label"], "COM10  · 使用中");
+        assert_eq!(item["baud"], 115200);
+    }
 
     #[tokio::test]
     async fn page_and_history_roundtrip() {
@@ -1513,6 +1550,7 @@ mod tests {
             "1700000000123456789"
         );
 
+        socket.close(None).await.unwrap();
         let _ = stop_tx.send(());
         server.await.unwrap();
     }
@@ -1526,8 +1564,10 @@ mod tests {
         (status, value)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn lagged_subscription_keeps_target_window_and_live_stream() {
+        use serialport::SerialPort;
         use std::io::Write;
         use tokio_tungstenite::tungstenite::Message as WsMsg;
         let tmp = temp_db();
@@ -1596,7 +1636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn llm_reads_history_and_drives_a_pty() {
+    async fn llm_reads_history_without_a_serial_port() {
         let tmp = temp_db();
         let session = tmp
             .db
@@ -1675,7 +1715,16 @@ mod tests {
         assert_eq!(older["lines"].as_array().unwrap().len(), 1);
         assert_eq!(older["lines"][0]["text"], "one");
         assert_eq!(older["has_more"], false);
+    }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn llm_drives_a_pty() {
+        use serialport::SerialPort;
+        use std::io::Read;
+
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
         let (mut master, slave) = serialport::TTYPort::pair().expect("pty");
         let path = slave.name().expect("slave path");
         drop(slave);
@@ -1728,7 +1777,26 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{stopped}");
         assert_eq!(stopped["active"], false);
+    }
 
+    #[tokio::test]
+    async fn llm_reports_platform_default_and_rejects_closed_writes() {
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
+        let default = if cfg!(windows) {
+            "COM1"
+        } else {
+            "/dev/ttyUSB0"
+        };
+        let Json(help) = llm_help().await;
+        let start = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cmd| cmd["path"] == "/api/llm/start")
+            .unwrap();
+        assert_eq!(start["body"]["device"], default);
+        assert_eq!(llm_status_value(&app).unwrap()["device"], default);
         let response = router(app)
             .oneshot(
                 Request::builder()

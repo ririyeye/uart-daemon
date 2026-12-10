@@ -879,29 +879,20 @@ impl Db {
     pub fn list_saved_ports(&self) -> anyhow::Result<Vec<SavedPort>> {
         let conn = self.reader();
         let mut stmt = conn.prepare(
-            "SELECT device, baud, data_bits, parity, stop_bits, flow, dtr, rts FROM saved_port",
+            "SELECT device, baud, data_bits, parity, stop_bits, flow, dtr, rts FROM saved_port
+             ORDER BY is_last DESC, updated_wall_ns DESC",
         )?;
         let rows = stmt.query_map([], map_saved_port)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn latest_session_for_device(&self, device: &str) -> anyhow::Result<Option<SessionRow>> {
-        let keys = device_keys(device);
+        let (predicate, keys) = device_filter(device);
         if keys.is_empty() {
             return Ok(None);
         }
-        let mut number = 1;
-        let in_list = keys
-            .iter()
-            .map(|_| {
-                let placeholder = format!("?{number}");
-                number += 1;
-                placeholder
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE device IN ({in_list}) ORDER BY id DESC LIMIT 1"
+            "SELECT {SESSION_COLS} FROM sessions WHERE {predicate} ORDER BY id DESC LIMIT 1"
         );
         let conn = self.reader();
         let mut stmt = conn.prepare(&sql)?;
@@ -940,33 +931,20 @@ impl Db {
         limit: usize,
     ) -> anyhow::Result<HistoryPage> {
         let limit = limit.clamp(1, 5000);
-        let keys = device_keys(device);
+        let (predicate, keys) = device_filter(device);
         if keys.is_empty() {
             return Ok(HistoryPage {
                 lines: Vec::new(),
                 has_more: false,
             });
         }
-        let mut number = 1;
-        let in_list = keys
-            .iter()
-            .map(|_| {
-                let placeholder = format!("?{number}");
-                number += 1;
-                placeholder
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let exclude_slot = number;
-        number += 1;
-        let before_slot = number;
-        number += 1;
-        let session_slot = number;
-        number += 1;
-        let limit_slot = number;
+        let exclude_slot = keys.len() + 1;
+        let before_slot = exclude_slot + 1;
+        let session_slot = before_slot + 1;
+        let limit_slot = session_slot + 1;
         let sql = format!(
             "SELECT {LINE_COLS} FROM lines
-             WHERE session_id IN (SELECT id FROM sessions WHERE device IN ({in_list}))
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
                AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
                AND id <= ?{before_slot}
                AND session_id <= ?{session_slot}
@@ -1004,7 +982,16 @@ impl Db {
     }
 }
 
-fn device_keys(device: &str) -> Vec<String> {
+/// 只对完整的 Windows COM 名使用 NOCASE。Unix 路径（包括 Windows 打开的旧库）
+/// 保留原来的区分大小写、短名和 /dev 路径匹配，无需改写已有 session。
+fn device_filter(device: &str) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if let Some(name) = crate::ports::com_port_name(device) {
+        return (
+            "device COLLATE NOCASE IN (?, ?)".into(),
+            vec![format!(r"\\.\{name}"), name],
+        );
+    }
     let mut keys = Vec::new();
     let push = |keys: &mut Vec<String>, value: String| {
         if !value.is_empty() && !keys.contains(&value) {
@@ -1012,6 +999,7 @@ fn device_keys(device: &str) -> Vec<String> {
         }
     };
     push(&mut keys, device.to_string());
+    #[cfg(unix)]
     if let Ok(real) = std::fs::canonicalize(device) {
         push(&mut keys, real.to_string_lossy().into_owned());
     }
@@ -1019,12 +1007,13 @@ fn device_keys(device: &str) -> Vec<String> {
     if !short.is_empty() && !short.contains('/') {
         push(&mut keys, format!("/dev/{short}"));
     }
-    keys
+    let slots = vec!["?"; keys.len()].join(", ");
+    (format!("device IN ({slots})"), keys)
 }
 
 fn map_saved_port(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedPort> {
     Ok(SavedPort {
-        device: row.get(0)?,
+        device: crate::ports::normalize_device(row.get_ref(0)?.as_str()?),
         baud: row.get::<_, i64>(1)? as u32,
         data_bits: row.get::<_, i64>(2)? as u8,
         parity: row.get(3)?,
@@ -1190,7 +1179,7 @@ fn insert_line(
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
         id: row.get(0)?,
-        device: row.get(1)?,
+        device: crate::ports::normalize_device(row.get_ref(1)?.as_str()?),
         baud: row.get(2)?,
         data_bits: row.get(3)?,
         parity: row.get(4)?,
@@ -1241,9 +1230,13 @@ fn map_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<LineRow> {
 
 #[cfg(test)]
 pub(crate) struct TempDb {
-    pub path: std::path::PathBuf,
     pub db: std::sync::Arc<Db>,
+    // Rust 按字段声明顺序析构。Windows 需要先关闭 SQLite 再删除文件。
+    _files: TempDbFiles,
 }
+
+#[cfg(test)]
+struct TempDbFiles(PathBuf);
 
 #[cfg(test)]
 pub(crate) fn temp_db() -> TempDb {
@@ -1253,7 +1246,10 @@ pub(crate) fn temp_db() -> TempDb {
     let path = std::env::temp_dir().join(format!("uart-daemon-{}-{n}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let db = std::sync::Arc::new(Db::open(&path).expect("temp db"));
-    TempDb { path, db }
+    TempDb {
+        db,
+        _files: TempDbFiles(path),
+    }
 }
 
 #[cfg(test)]
@@ -1265,16 +1261,18 @@ pub(crate) fn temp_db_limited(max_bytes: u64, prune_bytes: u64) -> TempDb {
         std::env::temp_dir().join(format!("uart-daemon-limit-{}-{n}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let db = std::sync::Arc::new(Db::open_limited(&path, max_bytes, prune_bytes).expect("temp db"));
-    TempDb { path, db }
+    TempDb {
+        db,
+        _files: TempDbFiles(path),
+    }
 }
 
 #[cfg(test)]
-impl Drop for TempDb {
+impl Drop for TempDbFiles {
     fn drop(&mut self) {
-        let name = self.path.to_string_lossy().to_string();
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(format!("{name}-wal"));
-        let _ = std::fs::remove_file(format!("{name}-shm"));
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(sidecar(&self.0, "-wal"));
+        let _ = std::fs::remove_file(sidecar(&self.0, "-shm"));
     }
 }
 
@@ -1419,6 +1417,59 @@ mod tests {
         assert_eq!(before.lines.len(), 1);
         assert_eq!(before.lines[0].text, "old");
         assert!(!before.has_more);
+        assert_eq!(
+            tmp.db
+                .latest_session_for_device("ttyUSB0")
+                .unwrap()
+                .unwrap()
+                .id,
+            second.id
+        );
+        assert!(tmp
+            .db
+            .latest_session_for_device("/dev/ttyusb0")
+            .unwrap()
+            .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn com_alias_history_spans_sessions_without_absorbing_unix_paths() {
+        let tmp = temp_db();
+        let mut cfg = cfg();
+        let mut sessions = Vec::new();
+        for device in [r"\\.\cOm10", "com10", "/dev/COM10", "COM100"] {
+            cfg.device = device.into();
+            let session = tmp.db.insert_session(&cfg, stamp(1)).unwrap();
+            let mut rx = LineAssembler::new(Dir::Rx);
+            tmp.db
+                .commit_chunk(session.id, Dir::Rx, stamp(1), b"line\n", None, &mut rx)
+                .unwrap();
+            sessions.push(session.id);
+        }
+        for alias in ["COM10", r"\\.\COM10", "CoM10"] {
+            let latest = tmp.db.latest_session_for_device(alias).unwrap().unwrap();
+            assert_eq!(latest.id, sessions[1]);
+            assert_eq!(latest.device, "COM10");
+            let page = tmp.db.history_lines(alias, None, None, 10).unwrap();
+            assert_eq!(
+                page.lines
+                    .iter()
+                    .map(|line| line.session_id)
+                    .collect::<Vec<_>>(),
+                sessions[..2]
+            );
+            let prior = tmp.db.prior_session_lines(alias, latest.id, 10).unwrap();
+            assert_eq!(prior.lines.len(), 1);
+            assert_eq!(prior.lines[0].session_id, sessions[0]);
+        }
+        let legacy = tmp
+            .db
+            .latest_session_for_device("/dev/COM10")
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.id, sessions[2]);
+        assert_eq!(legacy.device, "/dev/COM10");
     }
 
     #[test]
@@ -1507,8 +1558,11 @@ mod tests {
             conn.execute_batch("PRAGMA user_version = 2").unwrap();
         }
         let db = std::sync::Arc::new(Db::open(&path).unwrap());
-        let tmp = TempDb { path, db };
-        let conn = rusqlite::Connection::open(&tmp.path).unwrap();
+        let tmp = TempDb {
+            db,
+            _files: TempDbFiles(path),
+        };
+        let conn = rusqlite::Connection::open(&tmp.db.path).unwrap();
         let mode: i64 = conn
             .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
             .unwrap();
@@ -1576,13 +1630,13 @@ mod tests {
         assert!(lines.iter().all(|line| line.text != "partial-line"));
         assert!(lines.iter().any(|line| line.text == "NEW-LINE"));
 
-        let size = super::stored_bytes(&tmp.path);
+        let size = super::stored_bytes(&tmp.db.path);
         assert!(
             size <= max_bytes + 256 * 1024,
             "数据库大小 {size} 超过上限 {max_bytes}"
         );
 
-        let conn = rusqlite::Connection::open(&tmp.path).unwrap();
+        let conn = rusqlite::Connection::open(&tmp.db.path).unwrap();
         let mode: i64 = conn
             .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
             .unwrap();

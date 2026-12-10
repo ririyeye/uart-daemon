@@ -1,19 +1,16 @@
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use serialport::TTYPort;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::bus::{LiveEvent, SessionNote};
-use crate::capture::{
-    clip_source, io_loop, open_port, poke, wake_pipe, Stats, WriteReq, MAX_WRITE,
-};
+use crate::capture::{clip_source, io_loop, Stats, WriteReq, MAX_WRITE};
 use crate::config::PortConfig;
 use crate::db::{clamp_tail_bytes, ChunkRow, Db, LineRow, SessionRow, TAIL_LINES};
+use crate::serial::{open_port, wake_pair, WakeTx};
 use crate::timeutil::stamp;
 
 #[derive(Clone)]
@@ -37,7 +34,7 @@ struct Capture {
     device: String,
     stop: Arc<AtomicBool>,
     write_tx: SyncSender<WriteReq>,
-    wake: Option<std::os::fd::OwnedFd>,
+    wake: WakeTx,
     join: Option<JoinHandle<()>>,
     stats: Arc<Stats>,
 }
@@ -45,7 +42,7 @@ struct Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.wake.take();
+        self.wake.notify();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -119,18 +116,11 @@ impl App {
         let _ = self.inner.live.send(LiveEvent::Ports);
     }
 
-    pub fn open(&self, cfg: PortConfig) -> Result<SessionRow, String> {
+    pub fn open(&self, mut cfg: PortConfig) -> Result<SessionRow, String> {
         cfg.validate()?;
+        cfg.device = crate::ports::normalize_device(&cfg.device);
         let port = open_port(&cfg)?;
-        self.start_with_port(port, cfg)
-    }
-
-    pub(crate) fn start_with_port(
-        &self,
-        port: TTYPort,
-        cfg: PortConfig,
-    ) -> Result<SessionRow, String> {
-        cfg.validate()?;
+        let (wake_r, wake_w) = wake_pair().map_err(|err| format!("创建唤醒通道失败: {err}"))?;
         let db = Arc::clone(&self.inner.db);
         let live = self.inner.live.clone();
         {
@@ -142,7 +132,6 @@ impl App {
         let session = db
             .insert_session(&cfg, stamp())
             .map_err(|err| format!("数据库错误: {err:#}"))?;
-        let (wake_r, wake_w) = wake_pipe().map_err(|err| format!("创建唤醒管道失败: {err}"))?;
         let (write_tx, write_rx) = sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::new());
@@ -178,7 +167,7 @@ impl App {
                 device: cfg.device.clone(),
                 stop,
                 write_tx,
-                wake: Some(wake_w),
+                wake: wake_w,
                 join: Some(join),
                 stats,
             });
@@ -220,9 +209,7 @@ impl App {
         };
         match capture.write_tx.try_send(req) {
             Ok(()) => {
-                if let Some(wake) = capture.wake.as_ref() {
-                    poke(wake.as_raw_fd());
-                }
+                capture.wake.notify();
                 Ok(data.len())
             }
             Err(TrySendError::Full(_)) => Err("发送队列已满，稍后再试".into()),
@@ -310,7 +297,7 @@ impl App {
         };
         let live = active_session
             .as_ref()
-            .is_some_and(|row| same_device(&row.device, device));
+            .is_some_and(|row| crate::ports::same_device(&row.device, device));
         let session = if live {
             active_session.clone()
         } else {
@@ -488,32 +475,40 @@ impl App {
     }
 }
 
-fn same_device(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    let left = crate::ports::display_name(left);
-    let right = crate::ports::display_name(right);
-    !left.is_empty() && left == right
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{reconstruct_line, temp_db};
     use crate::linebuf::Dir;
     use serialport::SerialPort;
-    use serialport::TTYPort;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     #[test]
     fn pty_roundtrip_keeps_time_and_raw_bytes() {
-        let tmp = temp_db();
-        let app = App::new(Arc::clone(&tmp.db));
-        let (mut master, slave) = TTYPort::pair().expect("pty");
+        let (master, slave) = serialport::TTYPort::pair().expect("pty");
         let path = slave.name().expect("slave path");
         drop(slave);
+        roundtrip(master, path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需要 UART_TEST_PORT 和 UART_TEST_PEER 指向一对互连的 COM 口"]
+    fn com_pair_roundtrip() {
+        let path = std::env::var("UART_TEST_PORT").expect("UART_TEST_PORT");
+        let peer = std::env::var("UART_TEST_PEER").expect("UART_TEST_PEER");
+        let master = serialport::new(peer, 115200)
+            .dtr_on_open(false)
+            .open_native()
+            .expect("打开对端 COM 口");
+        roundtrip(master, path);
+    }
+
+    fn roundtrip(mut master: crate::serial::Port, path: String) {
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
         let session = app
             .open(PortConfig {
                 device: path,
@@ -524,9 +519,9 @@ mod tests {
                 flow: "none".into(),
                 dtr: false,
                 rts: false,
-                exclusive: false,
+                exclusive: cfg!(windows),
             })
-            .expect("open pty");
+            .expect("打开采集串口");
 
         master.write_all(b"hello\n").unwrap();
         let line = wait_line(&tmp.db, session.id, "hello");
@@ -568,6 +563,10 @@ mod tests {
         assert_eq!(tx_chunk.data, b"ping\r");
         assert_eq!(tx_chunk.source.as_deref(), Some("test"));
         app.close().unwrap();
+        assert!(!app.status().unwrap().active);
+        let ended = tmp.db.session(session.id).unwrap().unwrap();
+        assert!(ended.ended_mono_ns.is_some());
+        assert_eq!((ended.rx_bytes, ended.tx_bytes), (6, 5));
     }
 
     fn wait_line(db: &Db, session: i64, text: &str) -> crate::db::LineRow {

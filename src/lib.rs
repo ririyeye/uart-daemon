@@ -12,6 +12,7 @@ mod hotplug;
 mod http;
 mod linebuf;
 mod ports;
+mod serial;
 mod timeutil;
 
 use std::net::SocketAddr;
@@ -70,7 +71,7 @@ struct Cli {
     #[arg(long)]
     rts: bool,
 
-    /// 不独占串口
+    /// 不独占串口（仅 Unix；Windows COM 口始终独占）
     #[arg(long)]
     shared: bool,
 }
@@ -120,7 +121,7 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
             session.frame()
         );
     } else if let Some(saved) = app.db().load_last_port()? {
-        if std::path::Path::new(&saved.device).exists() {
+        if ports::is_present(&saved.device) {
             match app.open(saved.to_config()) {
                 Ok(session) => println!(
                     "串口         恢复 {} @ {} {}",

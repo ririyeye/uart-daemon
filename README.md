@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **独占串口**：默认排他打开，避免两个进程抢同一块板卡；`--shared` 可关闭独占。
+- **独占串口**：默认排他打开，避免两个进程抢同一块板卡；Unix 可用 `--shared` 关闭独占，Windows COM 口只支持独占。
 - **原始字节入库**：`chunks` 表保存每批读/写的字节和时间；`lines` 表用偏移指回 `chunks`，文本行是有损 UTF-8，二进制内容不丢。
 - **两种时间**：`ts_wall_ns` 给人看（可能被 NTP 调整），`ts_mono_ns` 用来量间隔。
 - **网页三种视图**：终端（xterm.js）、带时间的日志（支持上翻分页）、每批字节的 Hex。
@@ -19,11 +19,20 @@
 
 ## 构建与运行
 
-需要 Rust（edition 2021）和 Linux。串口用 `serialport` crate。
+支持 Linux 和 Windows 原生运行。需要 Rust 和 C 编译工具链（SQLite 随程序编译；Windows MSVC 可使用 Visual Studio Build Tools 的「使用 C++ 的桌面开发」）。
+
+Linux：
 
 ```sh
 cargo build --release --locked
 ./target/release/uart-daemon --device /dev/ttyUSB0 --baud 115200
+```
+
+Windows（PowerShell，`COM10` 换成设备管理器里的实际端口号）：
+
+```powershell
+cargo build --release --locked
+.\target\release\uart-daemon.exe --device COM10 --baud 115200
 ```
 
 默认监听 `127.0.0.1:48710`，浏览器打开 <http://127.0.0.1:48710/>。不传 `--device` 时在网页里选串口，或让 daemon 恢复上次的参数。
@@ -41,7 +50,7 @@ cargo build --release --locked
 | `--stop-bits` | `1` | 1 或 2 |
 | `--flow` | `none` | none/hardware/software |
 | `--dtr` / `--rts` | 拉低 | 打开后拉高，默认拉低避免板卡复位 |
-| `--shared` | 独占 | 不独占串口 |
+| `--shared` | 独占 | 不独占串口（仅 Unix） |
 
 监听地址不是回环时，服务没有鉴权，同网段的人可以读写串口，daemon 会打印警告。
 
@@ -60,14 +69,23 @@ cargo test --locked
 cargo build --locked && python3 tests/e2e/sync.py
 ```
 
-第一条包含稀疏 ID 翻页和真实 WebSocket 广播积压恢复测试。第二条是端到端测试：自建两个 PTY、临时 SQLite 和 Chromium 实例，按编号核对日志 DOM、xterm 滚动缓冲和数据库内容。需要 Python 3、Node.js 和 Chromium/Chrome；找不到浏览器时用 `CHROME` 指定可执行文件路径。
+第一条在两个平台都可运行；Unix 还会通过 PTY 验证串口双向收发和 WebSocket 广播积压恢复。第二条是 Linux 端到端测试：自建两个 PTY、临时 SQLite 和 Chromium 实例，按编号核对日志 DOM、xterm 滚动缓冲和数据库内容。需要 Python 3、Node.js 和 Chromium/Chrome；找不到浏览器时用 `CHROME` 指定可执行文件路径。
+
+Windows 如有一对互连的虚拟或物理串口，可以额外验证实际 COM 收发、入库及关闭。把下面的端口号替换为这对端口：
+
+```powershell
+$env:UART_TEST_PORT = "COM10"
+$env:UART_TEST_PEER = "COM11"
+cargo test --locked com_pair_roundtrip -- --ignored
+```
 
 ## 结构
 
 ```text
 src/
   app.rs       会话与串口开关
-  capture.rs   采集线程，唯一操作串口的地方
+  capture.rs   两个平台共用的采集、入库、广播与会话收尾
+  serial.rs    串口配置；serial/unix.rs、serial/windows.rs 实现读取与唤醒
   db.rs        SQLite 读写、分页查询、磁盘淘汰
   http.rs      HTTP API、WebSocket、静态文件
   linebuf.rs   把字节流切成文本行
