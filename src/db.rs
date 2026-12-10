@@ -415,13 +415,25 @@ impl Db {
     }
 
     pub fn tail_chunks(&self, session_id: i64, max_bytes: usize) -> anyhow::Result<ChunkWindow> {
+        self.chunks_before(session_id, None, max_bytes)
+    }
+
+    pub fn chunks_before(
+        &self,
+        session_id: i64,
+        before_id: Option<i64>,
+        max_bytes: usize,
+    ) -> anyhow::Result<ChunkWindow> {
         let max_bytes = max_bytes.max(1) as i64;
-        let conn = self.reader();
+        let upper = before_id.map_or(i64::MAX, |id| id.saturating_sub(1));
+        // The size scan, offset and payload must all describe the same WAL snapshot.
+        let reader = self.reader();
+        let conn = reader.unchecked_transaction()?;
         let (first_id, truncated) = {
             let mut stmt = conn.prepare(
-                "SELECT id, LENGTH(data) FROM chunks WHERE session_id = ?1 ORDER BY id DESC",
+                "SELECT id, LENGTH(data) FROM chunks WHERE session_id = ?1 AND id <= ?2 ORDER BY id DESC",
             )?;
-            let mut rows = stmt.query(params![session_id])?;
+            let mut rows = stmt.query(params![session_id, upper])?;
             let mut chosen: Vec<i64> = Vec::new();
             let mut total = 0i64;
             let mut truncated = false;
@@ -455,11 +467,11 @@ impl Db {
         )?;
         let sql = format!(
             "SELECT {CHUNK_COLS} FROM chunks
-             WHERE session_id = ?1 AND id >= ?2 ORDER BY id"
+             WHERE session_id = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY id"
         );
         let mut stmt = conn.prepare(&sql)?;
         let chunks = stmt
-            .query_map(params![session_id, first_id], map_chunk)?
+            .query_map(params![session_id, first_id, upper], map_chunk)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ChunkWindow {
             chunks,
@@ -505,16 +517,37 @@ impl Db {
     }
 
     pub fn lines_tail(&self, session_id: i64, limit: usize) -> anyhow::Result<Vec<LineRow>> {
+        Ok(self.session_lines_before(session_id, None, limit)?.lines)
+    }
+
+    pub fn session_lines_before(
+        &self,
+        session_id: i64,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<HistoryPage> {
         let conn = self.reader();
         let sql = format!(
-            "SELECT {LINE_COLS} FROM lines WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2"
+            "SELECT {LINE_COLS} FROM lines WHERE session_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
-            .query_map(params![session_id, limit as i64], map_line)?
+            .query_map(
+                params![
+                    session_id,
+                    before_id.map_or(i64::MAX, |id| id.saturating_sub(1)),
+                    limit as i64 + 1
+                ],
+                map_line,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
         rows.reverse();
-        Ok(rows)
+        Ok(HistoryPage {
+            lines: rows,
+            has_more,
+        })
     }
 
     pub fn lines_overlapping(
@@ -878,12 +911,32 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// 这一路串口在本次打开之前的文本。`before_id` 用来往上翻。
+    /// 按设备翻页；before_id 是不包含在结果中的行游标。
     pub fn history_lines(
         &self,
         device: &str,
         before_id: Option<i64>,
         exclude_session: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<HistoryPage> {
+        self.device_line_page(device, before_id, exclude_session, None, limit)
+    }
+
+    pub fn prior_session_lines(
+        &self,
+        device: &str,
+        session_id: i64,
+        limit: usize,
+    ) -> anyhow::Result<HistoryPage> {
+        self.device_line_page(device, None, None, Some(session_id), limit)
+    }
+
+    fn device_line_page(
+        &self,
+        device: &str,
+        before_id: Option<i64>,
+        exclude_session: Option<i64>,
+        before_session: Option<i64>,
         limit: usize,
     ) -> anyhow::Result<HistoryPage> {
         let limit = limit.clamp(1, 5000);
@@ -908,12 +961,15 @@ impl Db {
         number += 1;
         let before_slot = number;
         number += 1;
+        let session_slot = number;
+        number += 1;
         let limit_slot = number;
         let sql = format!(
             "SELECT {LINE_COLS} FROM lines
              WHERE session_id IN (SELECT id FROM sessions WHERE device IN ({in_list}))
                AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
-               AND (?{before_slot} = 0 OR id < ?{before_slot})
+               AND id <= ?{before_slot}
+               AND session_id <= ?{session_slot}
              ORDER BY id DESC
              LIMIT ?{limit_slot}"
         );
@@ -922,7 +978,17 @@ impl Db {
         let mut values: Vec<rusqlite::types::Value> =
             keys.into_iter().map(rusqlite::types::Value::Text).collect();
         values.push((exclude_session.unwrap_or(0)).into());
-        values.push((before_id.unwrap_or(0)).into());
+        values.push(
+            before_id
+                .filter(|id| *id != 0)
+                .map_or(i64::MAX, |id| id.saturating_sub(1))
+                .into(),
+        );
+        values.push(
+            before_session
+                .map_or(i64::MAX, |id| id.saturating_sub(1))
+                .into(),
+        );
         values.push(((limit + 1) as i64).into());
         let params = rusqlite::params_from_iter(values);
         let mut rows = stmt
@@ -1353,6 +1419,75 @@ mod tests {
         assert_eq!(before.lines.len(), 1);
         assert_eq!(before.lines[0].text, "old");
         assert!(!before.has_more);
+    }
+
+    #[test]
+    fn cursors_cover_retained_rows_and_chunks_across_concurrent_appends() {
+        let tmp = temp_db();
+        let a = tmp.db.insert_session(&cfg(), stamp(1)).unwrap().id;
+        let mut other = cfg();
+        other.device = "/dev/ttyUSB1".into();
+        let b = tmp.db.insert_session(&other, stamp(2)).unwrap().id;
+        let mut rx = LineAssembler::new(Dir::Rx);
+        let mut noise = LineAssembler::new(Dir::Rx);
+        let mut ids = Vec::new();
+        let mut chunks = Vec::new();
+        let line = b"same\n";
+        for i in 0..401 {
+            if i % 17 == 0 {
+                tmp.db
+                    .commit_chunk(b, Dir::Rx, stamp(i), line, None, &mut noise)
+                    .unwrap();
+            }
+            let c = tmp
+                .db
+                .commit_chunk(a, Dir::Rx, stamp(i), line, None, &mut rx)
+                .unwrap();
+            ids.push(c.lines[0].id);
+            chunks.push(c.chunk_id);
+        }
+        let mut before = None;
+        for (lo, hi) in [(201, 401), (1, 201), (0, 1)] {
+            let page = tmp
+                .db
+                .history_lines(&cfg().device, before, None, 200)
+                .unwrap();
+            let session_page = tmp.db.session_lines_before(a, before, 200).unwrap();
+            assert_eq!(page.lines, session_page.lines);
+            assert_eq!(page.has_more, lo != 0);
+            assert_eq!(session_page.has_more, page.has_more);
+            assert_eq!(
+                page.lines.iter().map(|l| l.id).collect::<Vec<_>>(),
+                ids[lo..hi]
+            );
+            before = Some(page.lines[0].id);
+            tmp.db
+                .commit_chunk(a, Dir::Rx, stamp(500), line, None, &mut rx)
+                .unwrap();
+        }
+        let window = tmp
+            .db
+            .chunks_before(a, Some(chunks[201]), 200 * line.len())
+            .unwrap();
+        assert_eq!(
+            window.chunks.iter().map(|c| c.id).collect::<Vec<_>>(),
+            chunks[1..201]
+        );
+        assert_eq!(window.base_offset, line.len() as u64);
+        assert!(window.truncated);
+        let first = tmp
+            .db
+            .chunks_before(a, Some(window.chunks[0].id), 100)
+            .unwrap();
+        assert_eq!(first.chunks.len(), 1);
+        assert_eq!(first.chunks[0].id, chunks[0]);
+        assert!(!first.truncated);
+        assert!(tmp
+            .db
+            .prior_session_lines(&cfg().device, a, 200)
+            .unwrap()
+            .lines
+            .is_empty());
     }
 
     #[test]

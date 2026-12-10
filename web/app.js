@@ -1,4 +1,6 @@
 const TAIL = 262144;
+const HISTORY_PAGE = 200;
+const LOG_WINDOW = 5000;
 const PREF = "uart-daemon-prefs-v1";
 
 const deviceSel = document.getElementById("device");
@@ -36,13 +38,24 @@ const state = {
   socketGen: 0,
   connected: false,
   booted: false,
-  followLive: true,
+  target: { t: "subscribe_latest" },
+  requestId: 0,
+  awaitingBacklog: true,
+  generation: 0,
+  scope: "",
   viewDevice: "",
   liveSessionId: null,
   viewedId: null,
   viewed: null,
   historyLines: [],
   historyHasMore: false,
+  logHasMore: false,
+  pinned: false,
+  paused: false,
+  lineBudget: LOG_WINDOW,
+  chunkBudget: TAIL * 4,
+  chunkBytes: 0,
+  renderGen: 0,
   showMarker: false,
   loadingHistory: false,
   rendering: false,
@@ -56,7 +69,7 @@ const state = {
   lastLineId: 0,
   baseOffset: 0,
   truncated: false,
-  clearedBefore: 0,
+  clearedBefore: null,
   mode: "terminal",
   showTx: false,
 };
@@ -79,12 +92,14 @@ term.loadAddon(fit);
 term.open(termEl);
 termEl.addEventListener("wheel", (event) => {
   if (state.mode !== "terminal" || event.deltaY >= 0) return;
+  pinWindow();
   if (term.buffer.active.viewportY > 0) return;
   event.preventDefault();
   requestOlderHistory();
 }, { capture: true, passive: false });
 logEl.addEventListener("wheel", (event) => {
   if (state.mode !== "log" || event.deltaY >= 0) return;
+  pinWindow();
   if (logEl.scrollTop > 0) return;
   event.preventDefault();
   requestOlderHistory();
@@ -135,7 +150,11 @@ showTxBox.addEventListener("change", () => {
 });
 clearBtn.addEventListener("click", () => {
   state.clearedBefore = state.lastChunkId;
-  term.reset();
+  renderTerminal();
+});
+document.getElementById("latest-window").addEventListener("click", () => {
+  state.scope = "";
+  subscribe(state.target);
 });
 downloadBtn.addEventListener("click", downloadLog);
 sendBtn.addEventListener("click", sendLine);
@@ -147,12 +166,9 @@ lineInput.addEventListener("keydown", (event) => {
 });
 sessionSel.addEventListener("change", () => {
   if (sessionSel.value === "latest") {
-    state.followLive = true;
-    send({ t: "subscribe_latest", max_bytes: TAIL });
+    subscribe({ t: "subscribe_latest" });
   } else {
-    state.followLive = false;
-    state.viewedId = Number(sessionSel.value);
-    send({ t: "subscribe", session_id: state.viewedId, max_bytes: TAIL });
+    subscribe({ t: "subscribe", session_id: Number(sessionSel.value) });
   }
 });
 deviceSel.addEventListener("change", () => {
@@ -176,11 +192,7 @@ function connect() {
   socket.onopen = () => {
     if (gen !== state.socketGen) return;
     state.connected = true;
-    if (!state.followLive && state.viewedId) {
-      send({ t: "subscribe", session_id: state.viewedId, max_bytes: TAIL });
-    } else {
-      send({ t: "subscribe_latest", max_bytes: TAIL });
-    }
+    subscribe(state.target);
     renderStatus();
   };
   socket.onmessage = (event) => {
@@ -206,6 +218,22 @@ function send(obj) {
   state.socket.send(JSON.stringify(obj));
 }
 
+function subscribe(target) {
+  state.target = target;
+  state.awaitingBacklog = true;
+  state.generation++;
+  state.liveSessionId = null;
+  state.loadingHistory = false;
+  send({ ...target, request_id: ++state.requestId, max_bytes: TAIL });
+}
+
+// Only retain an older prefix if the two windows share a real row (IDs may be sparse).
+function overlapPrefix(old, incoming) {
+  if (!incoming.length) return [];
+  const index = old.findIndex(item => item.id === incoming[0].id);
+  return index > 0 ? old.slice(0, index) : [];
+}
+
 function onMessage(msg) {
   if (msg.t === "backlog") applyBacklog(msg);
   else if (msg.t === "chunk") appendChunk(msg);
@@ -219,37 +247,51 @@ function onMessage(msg) {
 }
 
 function applyBacklog(msg) {
-  const previousDevice = state.viewDevice;
+  if (msg.request_id !== state.requestId) return;
+  state.awaitingBacklog = false;
+  const gen = ++state.generation;
+  const scope = state.target.t === "subscribe" ? `session:${msg.session?.id}` : `device:${msg.device}`;
+  const same = scope === state.scope;
+  const sameSession = same && state.viewedId === msg.session?.id;
+  const oldFloor = same && state.lines[0]?.id;
+  const oldChunkFloor = sameSession && state.chunks[0]?.id;
+  const historyFloor = same && state.pinned && state.historyLines[0]?.id;
+  const historyBudget = state.historyLines.length + LOG_WINDOW;
+  const oldOffset = state.baseOffset;
+  const oldTruncated = state.truncated;
+  const wasCleared = sameSession ? state.clearedBefore : null;
+  state.scope = scope;
+  state.loadingHistory = false;
+  if (!same) state.pinned = false;
+  state.paused = false;
   state.booted = true;
   state.viewed = msg.session || null;
-  state.viewDevice = msg.device || (msg.session && msg.session.device) || state.viewDevice;
+  state.viewDevice = msg.device || "";
   state.showMarker = !!msg.show_marker;
-  state.liveSessionId = state.showMarker && msg.session ? msg.session.id : null;
-  state.viewedId = state.liveSessionId;
+  state.viewedId = msg.session?.id ?? null;
+  state.liveSessionId = msg.active_session_id === state.viewedId ? state.viewedId : null;
   const incoming = msg.history_lines || [];
-  const sameDevice = previousDevice && devKey(previousDevice) === devKey(state.viewDevice);
-  // 串口还在刷的时候，滞后的 backlog 会重发最近一页。已经翻出来的更早行按 id 留住，避免接缝被冲掉。
-  if (sameDevice && state.historyLines.length && incoming.length) {
-    const floor = incoming[0].id;
-    const byId = new Map();
-    for (const line of state.historyLines) {
-      if (line.id < floor) byId.set(line.id, line);
-    }
-    for (const line of incoming) byId.set(line.id, line);
-    const keptOlder = [...byId.keys()].some((id) => id < floor);
-    state.historyLines = [...byId.values()].sort((a, b) => a.id - b.id);
-    if (!keptOlder) state.historyHasMore = !!msg.history_has_more;
-  } else {
-    state.historyLines = incoming;
-    state.historyHasMore = !!msg.history_has_more;
-  }
-  state.chunks = (msg.chunks || []).map(decodeChunk);
-  state.lines = msg.lines || [];
-  state.lastChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
-  state.lastLineId = state.lines.reduce((max, line) => Math.max(max, line.id), 0);
-  state.baseOffset = Number(msg.base_offset || 0);
-  state.truncated = !!msg.truncated;
-  state.clearedBefore = 0;
+  const older = same ? overlapPrefix(state.historyLines, incoming) : [];
+  state.historyLines = older.concat(incoming);
+  if (!older.length) state.historyHasMore = !!msg.history_has_more;
+  // The text timeline and the raw terminal have different units and different cursors.
+  // Never attach previous sessions immediately before a truncated active-session tail.
+  const recent = msg.lines_have_more ? msg.lines : incoming.concat(msg.lines || []);
+  const prefix = same ? overlapPrefix(state.lines, recent) : [];
+  const previousLength = same ? state.lines.length : 0;
+  state.lines = prefix.concat(recent);
+  if (!prefix.length) state.logHasMore = !!(msg.lines_have_more || msg.history_has_more);
+  const chunks = (msg.chunks || []).map(decodeChunk);
+  const rawPrefix = sameSession ? overlapPrefix(state.chunks, chunks) : [];
+  state.chunks = rawPrefix.concat(chunks);
+  state.chunkBytes = state.chunks.reduce((sum, c) => sum + c.bytes.length, 0);
+  state.baseOffset = rawPrefix.length ? oldOffset : Number(msg.base_offset || 0);
+  state.truncated = rawPrefix.length ? oldTruncated : !!msg.truncated;
+  state.lastChunkId = state.chunks.at(-1)?.id || 0;
+  state.lastLineId = state.lines.at(-1)?.id || 0;
+  state.clearedBefore = wasCleared;
+  state.lineBudget = state.pinned ? Math.max(LOG_WINDOW, previousLength + LOG_WINDOW) : LOG_WINDOW;
+  state.chunkBudget = Math.max(TAIL * 4, state.chunkBytes);
   if (msg.session && msg.active_session_id && msg.active_session_id === msg.session.id) {
     state.active = true;
     state.activeSession = msg.session;
@@ -261,16 +303,19 @@ function applyBacklog(msg) {
   paint(true);
   renderStatus();
   syncSessionSelect();
+  restoreWindow(gen, oldFloor, oldChunkFloor, historyFloor, historyBudget);
 }
 
 function appendChunk(msg) {
   if (!state.liveSessionId || msg.session_id !== state.liveSessionId) return;
   if (msg.id <= state.lastChunkId) return;
+  if (state.paused) return;
   const chunk = decodeChunk(msg);
   state.chunks.push(chunk);
+  state.chunkBytes += chunk.bytes.length;
   state.lastChunkId = chunk.id;
   trimChunks();
-  if (!state.rendering && state.mode === "terminal" && chunk.id > state.renderedChunkId && (state.showTx || chunk.dir === "rx")) {
+  if (state.mode === "terminal" && chunk.id > state.renderedChunkId && (state.showTx || chunk.dir === "rx")) {
     term.write(chunk.bytes);
     state.renderedChunkId = chunk.id;
   }
@@ -281,6 +326,7 @@ function appendChunk(msg) {
 
 function appendLines(msg) {
   if (!state.liveSessionId || msg.session_id !== state.liveSessionId) return;
+  if (state.paused) return;
   let changed = false;
   for (const line of msg.lines || []) {
     if (line.id <= state.lastLineId) continue;
@@ -288,7 +334,13 @@ function appendLines(msg) {
     state.lastLineId = line.id;
     changed = true;
   }
-  if (state.lines.length > 5000) state.lines.splice(0, state.lines.length - 5000);
+  if (state.lines.length > state.lineBudget) {
+    if (state.pinned && state.mode === "log") pauseWindow();
+    else {
+      state.lines.splice(0, state.lines.length - state.lineBudget);
+      state.logHasMore = true;
+    }
+  }
   if (changed && state.mode === "log") renderLog();
   updateEmpty();
 }
@@ -299,8 +351,10 @@ function onSession(msg) {
   else if (!msg.active) state.activeSession = null;
   if (msg.error) state.error = msg.error;
   else if (msg.active) state.error = "";
-  if (msg.active && msg.session && state.followLive && devKey(msg.session.device) !== devKey(state.viewDevice)) {
-    viewDevice(msg.session.device);
+  if (msg.active && msg.session && msg.session.id !== state.liveSessionId &&
+      (state.target.t === "subscribe_latest" ||
+       (state.target.t === "subscribe_device" && devKey(msg.session.device) === devKey(state.target.device)))) {
+    subscribe(state.target);
   }
   renderStatus();
   refreshSessions();
@@ -314,58 +368,40 @@ function paint(rebuildTerminal) {
 }
 
 function renderTerminal(options) {
-  const stick = !options || options.stick !== false;
-  const anchorId = options && Number.isFinite(options.anchorId) ? options.anchorId : null;
-  const parts = [];
-  for (const chunk of state.chunks) {
-    if (chunk.id <= state.clearedBefore) continue;
-    if (!state.showTx && chunk.dir === "tx") continue;
-    parts.push(chunk.bytes);
-  }
-  const includedMax = parts.length ? state.chunks[state.chunks.length - 1].id : 0;
-  let prefixLines = [];
-  let restLines = state.historyLines;
-  if (anchorId != null) {
-    prefixLines = state.historyLines.filter((line) => line.id < anchorId);
-    restLines = state.historyLines.filter((line) => line.id >= anchorId);
-  }
+  const gen = ++state.renderGen;
+  const cleared = state.clearedBefore !== null;
+  const history = state.truncated || cleared ? [] : state.historyLines;
+  const chunks = state.chunks.filter(c => c.id > (state.clearedBefore ?? 0) && (state.showTx || c.dir === "rx"));
+  const lineAnchor = options?.anchorId;
+  const chunkAnchor = options?.chunkAnchor;
+  const split = lineAnchor == null ? (chunkAnchor == null ? 0 : history.length) :
+    history.filter(line => line.id < lineAnchor).length;
+  const prefix = historyText(history.slice(0, split), false);
+  const suffix = historyText(history.slice(split), !state.truncated && !cleared);
+  const cut = chunkAnchor == null ? 0 : chunks.filter(c => c.id < chunkAnchor).length;
+  // Keep manually loaded pages in xterm's scrollback too (a chunk may contain many short lines).
+  if (state.pinned) {
+    let rows = history.length + term.rows;
+    for (const c of chunks) for (const b of c.bytes) if (b === 10) rows++;
+    term.options.scrollback = Math.max(term.options.scrollback, rows);
+  } else if (term.options.scrollback !== 10000) term.options.scrollback = 10000;
+  let anchorRow = 0;
   state.rendering = true;
-  term.reset();
-  const finish = (anchorRow) => {
-    const extra = [];
-    for (const chunk of state.chunks) {
-      if (chunk.id <= includedMax || chunk.id <= state.clearedBefore) continue;
-      if (!state.showTx && chunk.dir === "tx") continue;
-      extra.push(chunk.bytes);
-    }
-    const place = () => {
-      state.renderedChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
-      state.rendering = false;
-      if (anchorRow != null) term.scrollToLine(anchorRow);
-      else if (stick) term.scrollToBottom();
-    };
-    if (extra.length) term.write(concat(extra), place);
-    else place();
+  const anchor = () => { anchorRow = term.buffer.active.baseY + term.buffer.active.cursorY; };
+  // Queue reset, history and the captured byte window synchronously on xterm's one write queue.
+  // Later chunks are enqueued after them. No callback may write stale bytes or advance the cursor.
+  term.write("\x1bc" + prefix, anchor);
+  if (suffix) term.write(suffix);
+  if (cut) term.write(concat(chunks.slice(0, cut).map(c => c.bytes)), anchor);
+  const finish = () => {
+    if (gen !== state.renderGen) return;
+    state.rendering = false;
+    if (options?.previousBase != null) term.scrollToLine(Math.max(0, term.buffer.active.baseY - options.previousBase));
+    else if (options) term.scrollToLine(anchorRow);
+    else term.scrollToBottom();
   };
-  const live = concat(parts);
-  const writeRest = (anchorRow) => {
-    const history = historyText(restLines, true);
-    const afterHistory = () => {
-      if (live.length) term.write(live, () => finish(anchorRow));
-      else finish(anchorRow);
-    };
-    if (history) term.write(history, afterHistory);
-    else afterHistory();
-  };
-  const prefix = historyText(prefixLines, false);
-  if (prefix) {
-    term.write(prefix, () => {
-      const buffer = term.buffer.active;
-      writeRest(buffer.baseY + buffer.cursorY);
-    });
-  } else {
-    writeRest(anchorId != null ? 0 : null);
-  }
+  state.renderedChunkId = state.lastChunkId;
+  term.write(concat(chunks.slice(cut).map(c => c.bytes)), finish);
 }
 
 function historyText(lines, withMarker) {
@@ -381,20 +417,9 @@ function historyText(lines, withMarker) {
 
 function viewDevice(path) {
   if (!path) return;
-  state.viewDevice = path;
-  state.historyLines = [];
-  state.historyHasMore = false;
-  state.chunks = [];
-  state.lines = [];
-  state.showMarker = false;
-  state.liveSessionId = null;
-  state.viewedId = null;
-  state.followLive = devKey(path) === devKey(state.activeSession && state.activeSession.device);
-  term.reset();
-  send({ t: "subscribe_device", device: path, max_bytes: TAIL });
+  subscribe({ t: "subscribe_device", device: path });
 }
 
-const HISTORY_PAGE = 200;
 let toastTimer = 0;
 
 function showToast(message) {
@@ -405,56 +430,95 @@ function showToast(message) {
 }
 
 function requestOlderHistory() {
-  if (state.loadingHistory || state.rendering) return;
-  if (!state.viewDevice || !state.historyHasMore || !state.historyLines.length) {
+  if (state.awaitingBacklog || state.loadingHistory || (state.mode === "terminal" && state.rendering)) return;
+  if (state.mode === "terminal" && term.buffer.active.baseY >= term.options.scrollback) {
+    // The local byte window can contain more short/wrapped lines than xterm's default ring.
+    // Reveal that window first, even if the DB has no preceding page.
+    const previousBase = term.buffer.active.baseY;
+    term.options.scrollback *= 2;
+    renderTerminal({ previousBase });
+    return;
+  }
+  const kind = state.mode === "log" ? "log" : state.truncated ? "raw" : "history";
+  if (!(kind === "log" ? state.logHasMore : kind === "raw" || state.historyHasMore)) {
     showToast("没有更多历史数据");
     return;
   }
-  loadOlderHistory();
+  loadPage(kind, state.generation, true);
 }
 
-async function loadOlderHistory() {
-  if (state.loadingHistory || !state.historyHasMore || !state.viewDevice || !state.historyLines.length) return;
-  const anchorId = state.historyLines[0].id;
-  const device = state.viewDevice;
+function pinWindow() {
+  if (state.pinned || !state.booted) return;
+  state.pinned = true;
+  renderStatus();
+}
+
+async function loadPage(kind, gen, manual) {
+  const raw = kind === "raw";
+  const log = kind === "log";
+  const anchorId = (raw ? state.chunks : log ? state.lines : state.historyLines)[0]?.id;
+  if (!anchorId || gen !== state.generation || state.loadingHistory) return false;
   state.loadingHistory = true;
   try {
-    // 多取一行，把当前最老的那行也带回来，对上以后再丢掉。
-    const query = new URLSearchParams({
-      device,
-      before_id: String(anchorId + 1),
-      limit: String(HISTORY_PAGE + 1),
-    });
-    if (state.liveSessionId) query.set("exclude_session", String(state.liveSessionId));
-    const res = await fetch("/api/lines?" + query.toString());
+    const query = new URLSearchParams({ before_id: String(anchorId) });
+    if (raw || state.target.t === "subscribe") query.set("session_id", state.viewedId);
+    else query.set("device", state.viewDevice);
+    if (!log && !raw && state.showMarker) query.set("exclude_session", state.viewedId);
+    query.set(raw ? "max_bytes" : "limit", raw ? TAIL : HISTORY_PAGE);
+    const res = await fetch(`/api/${raw ? "chunks" : "lines"}?${query}`);
+    if (!res.ok) throw new Error(`读取历史失败：HTTP ${res.status}`);
     const body = await res.json();
-    if (state.viewDevice !== device || !state.historyLines.some((line) => line.id === anchorId)) return;
-    const seen = new Set(state.historyLines.map((line) => line.id));
-    const fresh = [];
-    for (const line of body.lines || []) {
-      if (!line || line.id >= anchorId || seen.has(line.id)) continue;
-      seen.add(line.id);
-      fresh.push(line);
+    if (gen !== state.generation) return false;
+    if (!body.ok) throw new Error(body.error || "读取历史失败");
+    // A sliding live window may have evicted the anchor while HTTP was in flight.
+    if ((raw ? state.chunks : log ? state.lines : state.historyLines)[0]?.id !== anchorId) return false;
+    if (raw) {
+      const page = body.chunks.map(decodeChunk);
+      state.chunks = page.concat(state.chunks);
+      state.chunkBytes += page.reduce((n, c) => n + c.bytes.length, 0);
+      if (manual) state.chunkBudget = Math.max(state.chunkBudget, state.chunkBytes + TAIL);
+      if (page.length) state.baseOffset = Number(body.base_offset);
+      state.truncated = body.truncated;
+    } else if (log) {
+      state.lines = body.lines.concat(state.lines);
+      state.logHasMore = body.has_more;
+      if (manual) state.lineBudget = Math.max(state.lineBudget, state.lines.length + HISTORY_PAGE);
+    } else {
+      state.historyLines = body.lines.concat(state.historyLines);
+      state.historyHasMore = body.has_more;
     }
-    fresh.sort((a, b) => a.id - b.id);
-    const trimmed = fresh.length > HISTORY_PAGE;
-    if (trimmed) fresh.splice(0, fresh.length - HISTORY_PAGE);
-    if (!fresh.length) {
-      state.historyHasMore = false;
-      showToast("没有更多历史数据");
-      return;
-    }
-    const byId = new Map(state.historyLines.map((line) => [line.id, line]));
-    for (const line of fresh) byId.set(line.id, line);
-    state.historyLines = [...byId.values()].sort((a, b) => a.id - b.id);
-    state.historyHasMore = !!body.has_more || trimmed;
-    if (state.mode === "terminal") renderTerminal({ stick: false, anchorId });
-    if (state.mode === "log") renderLog({ anchorId });
+    if (state.mode === "terminal" && !log) renderTerminal(manual ? (raw ? { chunkAnchor: anchorId } : { anchorId }) : undefined);
+    if (state.mode === "log" && log) renderLog(manual ? { anchorId } : undefined);
+    updateEmpty();
+    return true;
   } catch (err) {
-    setError(String(err));
+    if (gen === state.generation) showToast(`${err}，可上翻重试`);
+    return false;
   } finally {
-    state.loadingHistory = false;
+    if (gen === state.generation) state.loadingHistory = false;
   }
+}
+
+// On reconnect, refill from the DB up to the formerly visible window, without joining disjoint
+// arrays. Long outages remain pageable rather than downloading an unbounded capture on connect.
+async function restoreWindow(gen, lineFloor, chunkFloor, historyFloor, historyBudget) {
+  while (gen === state.generation && lineFloor && state.logHasMore &&
+         state.lines[0]?.id > lineFloor && state.lines.length < state.lineBudget) {
+    if (!await loadPage("log", gen, false)) break;
+  }
+  while (gen === state.generation && chunkFloor && state.truncated &&
+         state.chunks[0]?.id > chunkFloor && state.chunkBytes < state.chunkBudget) {
+    if (!await loadPage("raw", gen, false)) break;
+  }
+  while (gen === state.generation && historyFloor && state.historyHasMore &&
+         state.historyLines[0]?.id > historyFloor && state.historyLines.length < historyBudget) {
+    if (!await loadPage("history", gen, false)) break;
+  }
+}
+
+function pauseWindow() {
+  state.paused = true;
+  renderStatus();
 }
 
 function devKey(path) {
@@ -467,17 +531,21 @@ function renderLog(options) {
   const anchorId = options && Number.isFinite(options.anchorId) ? options.anchorId : null;
   const stick = anchorId == null && nearBottom(logEl);
   const format = (line) => {
-    const dir = (line.dir === "tx" ? "TX" : "RX") + (line.broken ? "*" : "");
-    return `${fmtNs(line.start_wall_ns)}  ${dir}  #${line.start_chunk_id}:${line.start_off}..#${line.end_chunk_id}:${line.end_off}  ${line.text}`;
+    if (!line.formatted) {
+      const dir = (line.dir === "tx" ? "TX" : "RX") + (line.broken ? "*" : "");
+      line.formatted = `${fmtNs(line.start_wall_ns)}  ${dir}  #${line.start_chunk_id}:${line.start_off}..#${line.end_chunk_id}:${line.end_off}  ${line.text}`;
+    }
+    return line.formatted;
   };
-  const history = state.historyLines.map(format);
-  const parts = history.slice();
-  if (state.showMarker) parts.push("—— 以上是历史数据 ——");
-  parts.push(...state.lines.map(format));
+  const parts = state.lines.map(format);
+  const firstLive = state.lines.findIndex(line => line.session_id === state.viewedId);
+  const marker = firstLive < 0 ? parts.length : firstLive;
+  if (state.showMarker) parts.splice(marker, 0, "—— 以上是历史数据 ——");
   logEl.textContent = parts.join("\n");
   if (anchorId != null) {
-    const index = state.historyLines.findIndex((line) => line.id === anchorId);
-    const height = logEl.scrollHeight / Math.max(parts.length, 1);
+    let index = state.lines.findIndex((line) => line.id === anchorId);
+    if (state.showMarker && marker <= index) index++;
+    const height = parseFloat(getComputedStyle(logEl).lineHeight);
     logEl.scrollTop = Math.max(0, index) * height;
   } else if (stick) {
     logEl.scrollTop = logEl.scrollHeight;
@@ -502,7 +570,7 @@ function renderHex() {
 }
 
 function updateEmpty() {
-  const has = state.mode === "log" ? state.lines.length : state.chunks.length;
+  const has = state.mode === "log" ? state.lines.length : state.chunks.length || (state.mode === "terminal" && state.historyLines.length);
   emptyEl.classList.toggle("hidden", has > 0);
   if (has) return;
   if (!state.booted) emptyEl.textContent = "正在载入最近的记录…";
@@ -531,8 +599,9 @@ function renderStatus() {
   const tx = liveHere ? state.activeSession.tx_bytes || 0 : viewing ? viewing.tx_bytes || 0 : 0;
   const last = liveHere ? state.activeSession.last_rx_wall_ns : null;
   counters.textContent = `RX ${fmtBytes(rx)} · TX ${fmtBytes(tx)}` + (last ? ` · 最近接收 ${fmtNs(last)}` : "");
-  note.textContent = state.error || (state.truncated ? "画面只保留最近一段，完整字节和时间在数据库里。" : "");
-  const sendOk = liveHere && state.connected;
+  note.textContent = state.error || (state.paused ? "已固定历史窗口，采集仍在继续。点「返回最新」恢复实时显示。" : state.truncated ? "正在显示最近一段，可上翻加载更早记录。" : "");
+  document.getElementById("latest-window").hidden = !state.pinned;
+  const sendOk = canSend();
   lineInput.disabled = !sendOk;
   sendBtn.disabled = !sendOk;
   syncPortButton();
@@ -544,6 +613,7 @@ function canSend() {
     state.active &&
     state.viewed &&
     state.activeSession &&
+    state.liveSessionId === state.viewed.id &&
     state.viewed.id === state.activeSession.id
   );
 }
@@ -576,8 +646,7 @@ async function openPort() {
       return;
     }
     state.error = "";
-    state.followLive = true;
-    viewDevice(body.session.device);
+    subscribe({ t: "subscribe_latest" });
     term.focus();
   } catch (err) {
     setError(String(err));
@@ -663,7 +732,7 @@ async function refreshSessions() {
       opt.textContent = `#${session.id} ${session.device} @ ${session.baud} ${session.frame}${mark}`;
       sessionSel.appendChild(opt);
     }
-    const want = state.followLive ? "latest" : String(state.viewedId || "");
+    const want = String(state.target.session_id || "latest");
     sessionSel.value = [...sessionSel.options].some((opt) => opt.value === want) ? want : previous || "latest";
   } catch (err) {
     /* 列表刷新失败不打断终端 */
@@ -707,7 +776,7 @@ function applyMode() {
 }
 
 function syncSessionSelect() {
-  const want = state.followLive ? "latest" : String(state.viewedId || "latest");
+  const want = String(state.target.session_id || "latest");
   if ([...sessionSel.options].some((opt) => opt.value === want)) sessionSel.value = want;
 }
 
@@ -755,11 +824,13 @@ function fitSoon() {
 }
 
 function trimChunks() {
-  let total = 0;
-  for (const chunk of state.chunks) total += chunk.bytes.length;
-  while (total > TAIL * 4 && state.chunks.length > 1) {
+  if (state.chunkBytes > state.chunkBudget && state.pinned && state.mode === "terminal") {
+    pauseWindow();
+    return;
+  }
+  while (state.chunkBytes > state.chunkBudget && state.chunks.length > 1) {
     const dropped = state.chunks.shift();
-    total -= dropped.bytes.length;
+    state.chunkBytes -= dropped.bytes.length;
     state.baseOffset += dropped.bytes.length;
     state.truncated = true;
   }

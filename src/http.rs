@@ -316,14 +316,13 @@ async fn handle_socket(mut socket: WebSocket, app: App) {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let Some(current) = sub.as_ref() else { continue; };
-                        let session_id = current.session_id;
+                        let requested = current.requested.clone();
                         if send_backlog(
                             &app,
                             &mut socket,
                             &mut live,
                             &mut sub,
-                            BacklogTarget::Session(session_id),
-                            crate::db::DEFAULT_TAIL_BYTES,
+                            requested,
                         ).await.is_err() {
                             break;
                         }
@@ -336,9 +335,17 @@ async fn handle_socket(mut socket: WebSocket, app: App) {
 }
 
 struct Sub {
-    session_id: i64,
+    requested: Requested,
+    session_id: Option<i64>,
     last_chunk_id: i64,
     last_line_id: i64,
+}
+
+#[derive(Clone)]
+struct Requested {
+    target: BacklogTarget,
+    max_bytes: usize,
+    request_id: Option<u64>,
 }
 
 async fn wait_live(
@@ -368,6 +375,11 @@ async fn handle_text(
         }
     };
     let max_bytes = msg.max_bytes.unwrap_or(crate::db::DEFAULT_TAIL_BYTES);
+    let request = |target| Requested {
+        target,
+        max_bytes,
+        request_id: msg.request_id,
+    };
     match msg.t.as_str() {
         "ping" => {
             socket
@@ -376,7 +388,7 @@ async fn handle_text(
                 .map_err(|_| ())?;
         }
         "subscribe_latest" => {
-            send_backlog(app, socket, live, sub, BacklogTarget::Latest, max_bytes).await?;
+            send_backlog(app, socket, live, sub, request(BacklogTarget::Latest)).await?;
         }
         "subscribe_device" => {
             let Some(device) = msg.device.clone() else {
@@ -391,8 +403,7 @@ async fn handle_text(
                 socket,
                 live,
                 sub,
-                BacklogTarget::Device(device),
-                max_bytes,
+                request(BacklogTarget::Device(device)),
             )
             .await?;
         }
@@ -409,8 +420,7 @@ async fn handle_text(
                 socket,
                 live,
                 sub,
-                BacklogTarget::Session(session_id),
-                max_bytes,
+                request(BacklogTarget::Session(session_id)),
             )
             .await?;
         }
@@ -454,11 +464,12 @@ async fn send_backlog(
     socket: &mut WebSocket,
     live: &mut Option<broadcast::Receiver<LiveEvent>>,
     sub: &mut Option<Sub>,
-    target: BacklogTarget,
-    max_bytes: usize,
+    requested: Requested,
 ) -> Result<(), ()> {
     let rx = app.subscribe();
     let app2 = app.clone();
+    let target = requested.target.clone();
+    let max_bytes = requested.max_bytes;
     let loaded =
         match tokio::task::spawn_blocking(move || app2.load_backlog(target, max_bytes)).await {
             Ok(Ok(backlog)) => backlog,
@@ -471,23 +482,20 @@ async fn send_backlog(
             }
             Err(_) => return Err(()),
         };
-    let payload = serde_json::to_string(&backlog_json(&loaded)).map_err(|_| ())?;
+    let mut payload = backlog_json(&loaded);
+    payload["request_id"] = json!(requested.request_id);
+    let payload = serde_json::to_string(&payload).map_err(|_| ())?;
     socket.send(Message::Text(payload)).await.map_err(|_| ())?;
-    if loaded.show_marker {
-        if let Some(session) = &loaded.session {
-            let last_chunk_id = loaded.chunks.last().map(|chunk| chunk.id).unwrap_or(0);
-            let last_line_id = loaded.lines.last().map(|line| line.id).unwrap_or(0);
-            *sub = Some(Sub {
-                session_id: session.id,
-                last_chunk_id,
-                last_line_id,
-            });
-        } else {
-            *sub = None;
-        }
-    } else {
-        *sub = None;
-    }
+    *sub = Some(Sub {
+        requested,
+        session_id: loaded
+            .session
+            .as_ref()
+            .map(|s| s.id)
+            .filter(|id| Some(*id) == loaded.active_session_id),
+        last_chunk_id: loaded.chunks.last().map_or(0, |c| c.id),
+        last_line_id: loaded.lines.last().map_or(0, |l| l.id),
+    });
     *live = Some(rx);
     Ok(())
 }
@@ -508,7 +516,7 @@ async fn forward(
             let Some(current) = sub.as_mut() else {
                 return Ok(());
             };
-            if chunk.session_id != current.session_id || chunk.id <= current.last_chunk_id {
+            if Some(chunk.session_id) != current.session_id || chunk.id <= current.last_chunk_id {
                 return Ok(());
             }
             current.last_chunk_id = chunk.id;
@@ -521,7 +529,7 @@ async fn forward(
             let Some(current) = sub.as_mut() else {
                 return Ok(());
             };
-            if lines.session_id != current.session_id {
+            if Some(lines.session_id) != current.session_id {
                 return Ok(());
             }
             let fresh: Vec<&LineRow> = lines
@@ -567,8 +575,9 @@ fn load_chunks(app: &App, query: &ChunkQuery) -> Result<Value, ApiError> {
         }));
     }
     let window = db
-        .tail_chunks(
+        .chunks_before(
             query.session_id,
+            query.before_id,
             crate::db::clamp_tail_bytes(query.max_bytes),
         )
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -601,15 +610,23 @@ fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
     let Some(session_id) = query.session_id else {
         return Err(ApiError::bad("需要 session_id 或 device"));
     };
-    let rows = if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
-        db.lines_overlapping(session_id, parse_ns(from_ns)?, parse_ns(to_ns)?, limit)
+    let (rows, has_more) = if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
+        let mut rows = db
+            .lines_overlapping(session_id, parse_ns(from_ns)?, parse_ns(to_ns)?, limit + 1)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        (rows, more)
     } else {
-        db.lines_tail(session_id, limit)
-    }
-    .map_err(|err| ApiError::internal(err.to_string()))?;
+        let page = db
+            .session_lines_before(session_id, query.before_id, limit)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        (page.lines, page.has_more)
+    };
     Ok(json!({
         "ok": true,
         "session_id": session_id,
+        "has_more": has_more,
         "lines": rows.iter().map(line_json).collect::<Vec<_>>(),
     }))
 }
@@ -1129,6 +1146,7 @@ fn backlog_json(backlog: &Backlog) -> Value {
         "device": backlog.device,
         "show_marker": backlog.show_marker,
         "history_has_more": backlog.history_has_more,
+        "lines_have_more": backlog.lines_have_more,
         "history_lines": backlog.history_lines.iter().map(line_json).collect::<Vec<_>>(),
         "session": session,
         "truncated": backlog.truncated,
@@ -1302,6 +1320,7 @@ impl WriteBody {
 #[derive(Deserialize)]
 struct ClientMsg {
     t: String,
+    request_id: Option<u64>,
     device: Option<String>,
     session_id: Option<i64>,
     max_bytes: Option<usize>,
@@ -1317,6 +1336,7 @@ struct LimitQuery {
 #[derive(Deserialize)]
 struct ChunkQuery {
     session_id: i64,
+    before_id: Option<i64>,
     max_bytes: Option<usize>,
     from_ns: Option<String>,
     to_ns: Option<String>,
@@ -1352,6 +1372,7 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -1503,6 +1524,75 @@ mod tests {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| panic!("无法解析 {status} {}", String::from_utf8_lossy(&bytes)));
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_keeps_target_window_and_live_stream() {
+        use std::io::Write;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let tmp = temp_db();
+        let app = App::new(Arc::clone(&tmp.db));
+        let (mut master, slave) = serialport::TTYPort::pair().unwrap();
+        let device = slave.name().unwrap();
+        drop(slave);
+        let cfg: OpenBody =
+            serde_json::from_value(json!({"device":device,"exclusive":false})).unwrap();
+        let session = app.open(cfg.into_config().unwrap()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = router(app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        for (request, marker) in [
+            ("subscribe_latest", true),
+            ("subscribe_device", true),
+            ("subscribe", false),
+        ] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+                .await
+                .unwrap();
+            ws.send(WsMsg::Text(
+                json!({"t":request,"device":device,"session_id":session.id,
+                "request_id":17,"max_bytes":1})
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            for round in 0..2 {
+                let raw = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let msg: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+                assert_eq!(msg["t"], "backlog");
+                assert_eq!(msg["show_marker"], marker);
+                assert_eq!(msg["request_id"], 17);
+                assert!(msg["chunks"].as_array().unwrap().len() <= 1);
+                if round == 0 {
+                    // This current-thread runtime cannot drain the receiver until we yield.
+                    for _ in 0..5000 {
+                        app.note_ports_changed();
+                    }
+                }
+            }
+            writeln!(master, "{request}").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let raw = ws.next().await.unwrap().unwrap();
+                    let msg: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+                    if msg["t"] == "lines" {
+                        assert_eq!(msg["session_id"], session.id);
+                        assert_eq!(msg["lines"][0]["text"], request);
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            ws.close(None).await.unwrap();
+        }
+        app.close().unwrap();
+        server.abort();
     }
 
     #[tokio::test]

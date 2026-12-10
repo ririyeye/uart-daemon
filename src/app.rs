@@ -82,6 +82,7 @@ pub struct Backlog {
     pub show_marker: bool,
     pub history_lines: Vec<LineRow>,
     pub history_has_more: bool,
+    pub lines_have_more: bool,
     pub chunks: Vec<ChunkRow>,
     pub lines: Vec<LineRow>,
     pub base_offset: u64,
@@ -315,18 +316,27 @@ impl App {
         } else {
             self.inner.db.latest_session_for_device(device)?
         };
-        let exclude = if live { active_id } else { None };
-        let history =
+        // If another client reopens the port while we are reading, a newer session
+        // must never appear in the prefix before this session.
+        let history = if let Some(id) = active_id.filter(|_| live) {
             self.inner
                 .db
-                .history_lines(device, None, exclude, crate::db::HISTORY_LINES)?;
+                .prior_session_lines(device, id, crate::db::HISTORY_LINES)?
+        } else {
+            self.inner
+                .db
+                .history_lines(device, None, None, crate::db::HISTORY_LINES)?
+        };
         let (chunks, lines, base_offset, truncated, rx_bytes, tx_bytes, last_rx) = if live {
             let session_id = active_id.expect("live 时有会话");
             let window = self
                 .inner
                 .db
                 .tail_chunks(session_id, clamp_tail_bytes(Some(max_bytes)))?;
-            let lines = self.inner.db.lines_tail(session_id, TAIL_LINES)?;
+            let lines = self
+                .inner
+                .db
+                .session_lines_before(session_id, None, TAIL_LINES)?;
             let (rx_bytes, tx_bytes, last_rx) = stats.map(|stats| stats.snapshot()).unwrap_or((
                 active_session
                     .as_ref()
@@ -348,7 +358,18 @@ impl App {
                 last_rx,
             )
         } else {
-            (Vec::new(), Vec::new(), 0, false, 0, 0, None)
+            (
+                Vec::new(),
+                crate::db::HistoryPage {
+                    lines: Vec::new(),
+                    has_more: false,
+                },
+                0,
+                false,
+                0,
+                0,
+                None,
+            )
         };
         Ok(Backlog {
             session,
@@ -358,7 +379,8 @@ impl App {
             history_lines: history.lines,
             history_has_more: history.has_more,
             chunks,
-            lines,
+            lines_have_more: lines.has_more,
+            lines: lines.lines,
             base_offset,
             truncated,
             rx_bytes,
@@ -376,7 +398,10 @@ impl App {
             .inner
             .db
             .tail_chunks(session_id, clamp_tail_bytes(Some(max_bytes)))?;
-        let lines = self.inner.db.lines_tail(session_id, TAIL_LINES)?;
+        let lines = self
+            .inner
+            .db
+            .session_lines_before(session_id, None, TAIL_LINES)?;
         let live = active_id == Some(session_id);
         let (rx_bytes, tx_bytes, last_rx_wall_ns) = if live {
             stats.map(|item| item.snapshot()).unwrap_or((
@@ -399,7 +424,8 @@ impl App {
             session: Some(session),
             active_session_id: active_id,
             chunks: window.chunks,
-            lines,
+            lines_have_more: lines.has_more,
+            lines: lines.lines,
             base_offset: window.base_offset,
             truncated: window.truncated,
             rx_bytes,
@@ -417,6 +443,7 @@ impl App {
             history_lines: Vec::new(),
             history_has_more: false,
             chunks: Vec::new(),
+            lines_have_more: false,
             lines: Vec::new(),
             base_offset: 0,
             truncated: false,
