@@ -1,7 +1,9 @@
 const TAIL = 262144;
 const PREF = "uart-daemon-prefs-v1";
 
-const deviceInput = document.getElementById("device");
+const deviceSel = document.getElementById("device");
+let preferredDevice = "";
+let lastPortKey = "";
 const baudInput = document.getElementById("baud");
 const bitsSel = document.getElementById("bits");
 const paritySel = document.getElementById("parity");
@@ -130,7 +132,7 @@ sessionSel.addEventListener("change", () => {
     send({ t: "subscribe", session_id: state.viewedId, max_bytes: TAIL });
   }
 });
-for (const el of [deviceInput, baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox, eolSel]) {
+for (const el of [deviceSel, baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox, eolSel]) {
   el.addEventListener("change", savePrefs);
 }
 
@@ -181,6 +183,7 @@ function onMessage(msg) {
   else if (msg.t === "chunk") appendChunk(msg);
   else if (msg.t === "lines") appendLines(msg);
   else if (msg.t === "session") onSession(msg);
+  else if (msg.t === "ports") refreshPorts();
   else if (msg.t === "error") {
     state.error = msg.message || "出错了";
     renderStatus();
@@ -344,9 +347,9 @@ function canSend() {
 }
 
 async function openPort() {
-  const device = deviceInput.value.trim();
+  const device = deviceSel.value.trim();
   const baud = Number(baudInput.value);
-  if (!device) return setError("先填写串口");
+  if (!device) return setError("先选择串口");
   if (!Number.isFinite(baud) || baud <= 0) return setError("波特率无效");
   setBusy(true);
   savePrefs();
@@ -411,20 +414,34 @@ async function refreshPorts() {
   try {
     const res = await fetch("/api/ports");
     const body = await res.json();
-    const list = document.getElementById("port-list");
-    list.replaceChildren();
-    for (const port of body.ports || []) {
-      const opt = document.createElement("option");
-      opt.value = port.path;
-      opt.label = port.label;
-      list.appendChild(opt);
-    }
-    if (!deviceInput.value && body.ports && body.ports.length) {
-      deviceInput.value = body.ports[0].path;
-    }
+    fillPorts(body.ports || []);
   } catch (err) {
     setError(String(err));
   }
+}
+
+function fillPorts(ports) {
+  const key = ports.map((port) => `${port.path}|${port.label}`).join("\n");
+  const wanted = deviceSel.value || preferredDevice;
+  if (key === lastPortKey && [...deviceSel.options].some((opt) => opt.value === wanted)) return;
+  lastPortKey = key;
+  deviceSel.replaceChildren();
+  if (!ports.length) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "没有串口";
+    deviceSel.appendChild(empty);
+    return;
+  }
+  for (const port of ports) {
+    const opt = document.createElement("option");
+    opt.value = port.path;
+    opt.textContent = port.label || port.name;
+    deviceSel.appendChild(opt);
+  }
+  const match = ports.find((port) => port.path === wanted || wanted.endsWith("/" + port.name));
+  deviceSel.value = match ? match.path : ports[0].path;
+  preferredDevice = deviceSel.value;
 }
 
 async function refreshSessions() {
@@ -493,7 +510,8 @@ function syncSessionSelect() {
 }
 
 function setError(message) {
-  state.error = message;
+  const text = String(message);
+  state.error = text.includes("Failed to fetch") ? "连不上 daemon" : text;
   renderStatus();
 }
 
@@ -602,7 +620,7 @@ function nearBottom(el) {
 function loadPrefs() {
   let prefs = {};
   try { prefs = JSON.parse(localStorage.getItem(PREF) || "{}"); } catch (err) { prefs = {}; }
-  if (prefs.device) deviceInput.value = prefs.device;
+  if (prefs.device && !prefs.device.includes("/by-id/")) preferredDevice = prefs.device;
   if (prefs.baud) baudInput.value = prefs.baud;
   if (prefs.bits) bitsSel.value = prefs.bits;
   if (prefs.parity) paritySel.value = prefs.parity;
@@ -618,7 +636,7 @@ function loadPrefs() {
 
 function savePrefs() {
   const prefs = {
-    device: deviceInput.value.trim(),
+    device: deviceSel.value.trim(),
     baud: baudInput.value.trim(),
     bits: bitsSel.value,
     parity: paritySel.value,

@@ -24,10 +24,11 @@
   </header>
 
   <section class="toolbar">
-    <label class="field grow">
+    <label class="field">
       <span>串口</span>
-      <input id="device" list="port-list" spellcheck="false" autocomplete="off" placeholder="/dev/ttyUSB0">
-      <datalist id="port-list"></datalist>
+      <select id="device">
+        <option value="">正在扫描…</option>
+      </select>
     </label>
     <button id="refresh" type="button" title="重新扫描串口">刷新</button>
     <label class="field">

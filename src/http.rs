@@ -95,14 +95,22 @@ async fn ports(State(app): State<App>) -> Json<Value> {
     let active = app.active_device();
     let mut listed = crate::ports::list_ports();
     if let Some(device) = &active {
-        if let Some(port) = listed.iter_mut().find(|port| port.path == *device) {
-            port.label = format!("{}  · 使用中", port.label);
+        let real = std::fs::canonicalize(device)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| device.clone());
+        if let Some(port) = listed
+            .iter_mut()
+            .find(|port| port.path == real || port.path == *device)
+        {
+            port.label = format!("{}  · 使用中", port.name);
         } else {
+            let name = crate::ports::display_name(device);
             listed.insert(
                 0,
                 crate::ports::PortInfo {
+                    name: name.clone(),
                     path: device.clone(),
-                    label: format!("{device}  · 当前"),
+                    label: format!("{name}  · 当前"),
                 },
             );
         }
@@ -110,6 +118,7 @@ async fn ports(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "ports": listed.into_iter().map(|port| json!({
+            "name": port.name,
             "path": port.path,
             "label": port.label,
         })).collect::<Vec<_>>(),
@@ -483,6 +492,12 @@ async fn forward(
             }
             socket
                 .send(Message::Text(lines_event_json(lines.session_id, &fresh)))
+                .await
+                .map_err(|_| ())?;
+        }
+        LiveEvent::Ports => {
+            socket
+                .send(Message::Text(r#"{"t":"ports"}"#.into()))
                 .await
                 .map_err(|_| ())?;
         }

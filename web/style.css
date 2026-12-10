@@ -88,10 +88,9 @@ input:focus, select:focus, button:focus-visible {
 
 .toolbar { flex-wrap: wrap; }
 .field { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; }
-.field.grow { flex: 1; min-width: 240px; }
 .field input, .field select { color: var(--text); min-width: 0; }
 #device, #baud { font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
-#device { width: 100%; }
+#device { min-width: 9rem; }
 .check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 
 .status { color: var(--muted); min-height: 36px; }

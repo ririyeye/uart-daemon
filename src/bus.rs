@@ -32,4 +32,5 @@ pub enum LiveEvent {
     Chunk(Arc<ChunkMsg>),
     Lines(Arc<LinesMsg>),
     Session(Arc<SessionNote>),
+    Ports,
 }

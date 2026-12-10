@@ -8,6 +8,7 @@ mod bus;
 mod capture;
 mod config;
 mod db;
+mod hotplug;
 mod http;
 mod linebuf;
 mod ports;
@@ -135,6 +136,7 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
     if !bound.ip().is_loopback() {
         println!("警告         监听地址不是本机回环，服务没有鉴权，同网段可以读写串口");
     }
+    hotplug::start(app.clone());
 
     let shutting_down = app.clone();
     axum::serve(listener, http::router(app))

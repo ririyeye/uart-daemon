@@ -109,6 +109,10 @@ impl App {
         self.inner.live.subscribe()
     }
 
+    pub fn note_ports_changed(&self) {
+        let _ = self.inner.live.send(LiveEvent::Ports);
+    }
+
     pub fn open(&self, cfg: PortConfig) -> Result<SessionRow, String> {
         cfg.validate()?;
         let port = open_port(&cfg)?;
