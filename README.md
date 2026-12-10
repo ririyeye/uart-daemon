@@ -1,0 +1,86 @@
+# uart-daemon
+
+独占一块串口，把收到的字节按时间写进 SQLite，并提供一个网页终端。
+
+一个进程只碰一次串口：采集线程负责读/写，每批字节打上墙上时钟和单调时钟后入库，再广播给网页。网页只是这些字节的三种看法——终端、日志、Hex——不改变采集本身。
+
+## 功能
+
+- **独占串口**：默认排他打开，避免两个进程抢同一块板卡；`--shared` 可关闭独占。
+- **原始字节入库**：`chunks` 表保存每批读/写的字节和时间；`lines` 表用偏移指回 `chunks`，文本行是有损 UTF-8，二进制内容不丢。
+- **两种时间**：`ts_wall_ns` 给人看（可能被 NTP 调整），`ts_mono_ns` 用来量间隔。
+- **网页三种视图**：终端（xterm.js）、带时间的日志（支持上翻分页）、每批字节的 Hex。
+- **实时与补历史**：WebSocket 推送实时数据，重连或切会话时从数据库补最近一段，按行 ID 和 chunk ID 去重。
+- **发送**：网页底栏发送一行（CR/LF/CRLF 可选），点进终端后按键直接写到串口。
+- **状态保持**：上次的串口参数会保存，下次启动自动尝试恢复。
+- **热插拔**：自动刷新串口列表，板卡插拔后不用重启。
+- **供程序/LLM 调用的 HTTP 接口**：`/api/llm/status`、`/api/llm/ports`、`/api/llm/start`、`/api/llm/stop`、`/api/llm/send`、`/api/llm/lines`、`/api/llm/history`，用 `GET /api/llm` 获取用法。
+- **磁盘有上限**：数据库超过 4 GB 后从最早记录开始删除约 500 MB。
+
+## 构建与运行
+
+需要 Rust（edition 2021）和 Linux。串口用 `serialport` crate。
+
+```sh
+cargo build --release --locked
+./target/release/uart-daemon --device /dev/ttyUSB0 --baud 115200
+```
+
+默认监听 `127.0.0.1:48710`，浏览器打开 <http://127.0.0.1:48710/>。不传 `--device` 时在网页里选串口，或让 daemon 恢复上次的参数。
+
+常用参数：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--listen` | `127.0.0.1:48710` | 监听地址 |
+| `--db` | `uart-data/uart.db` | SQLite 路径 |
+| `--device` | 无 | 启动后立即打开的串口 |
+| `--baud` | `115200` | 波特率 |
+| `--data-bits` | `8` | 5/6/7/8 |
+| `--parity` | `none` | none/odd/even |
+| `--stop-bits` | `1` | 1 或 2 |
+| `--flow` | `none` | none/hardware/software |
+| `--dtr` / `--rts` | 拉低 | 打开后拉高，默认拉低避免板卡复位 |
+| `--shared` | 独占 | 不独占串口 |
+
+监听地址不是回环时，服务没有鉴权，同网段的人可以读写串口，daemon 会打印警告。
+
+## 数据
+
+默认数据库在 `uart-data/uart.db`（`/target`、`/uart-data` 已在 `.gitignore` 中）。三张表：
+
+- `sessions`：每次打开串口的设备、波特率和帧格式。
+- `chunks`：原始字节、墙上时钟、单调时钟。
+- `lines`：文本行和它在 `chunks` 中的 `[start_off, end_off)`。
+
+## 测试
+
+```sh
+cargo test --locked
+cargo build --locked && python3 tests/e2e/sync.py
+```
+
+第一条包含稀疏 ID 翻页和真实 WebSocket 广播积压恢复测试。第二条是端到端测试：自建两个 PTY、临时 SQLite 和 Chromium 实例，按编号核对日志 DOM、xterm 滚动缓冲和数据库内容。需要 Python 3、Node.js 和 Chromium/Chrome；找不到浏览器时用 `CHROME` 指定可执行文件路径。
+
+## 结构
+
+```text
+src/
+  app.rs       会话与串口开关
+  capture.rs   采集线程，唯一操作串口的地方
+  db.rs        SQLite 读写、分页查询、磁盘淘汰
+  http.rs      HTTP API、WebSocket、静态文件
+  linebuf.rs   把字节流切成文本行
+  bus.rs       实时事件广播
+  hotplug.rs   串口热插拔扫描
+  ports.rs     串口枚举
+  config.rs    串口参数与校验
+web/           网页（xterm.js 已放在 vendor/）
+tests/e2e/     PTY + Chromium 端到端测试
+```
+
+更细的设计见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 许可
+
+MIT OR Apache-2.0。
