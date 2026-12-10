@@ -17,14 +17,21 @@
 html, body {
   height: 100%;
   margin: 0;
+  overflow: hidden;
 }
 
 body {
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   background: var(--bg);
   color: var(--text);
   font: 13px/1.45 "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Segoe UI", sans-serif;
+}
+
+.controls {
+  min-height: 0;
+  overflow: auto;
 }
 
 header, .toolbar, .status, footer {
@@ -92,13 +99,13 @@ input:focus, select:focus, button:focus-visible {
 }
 
 .toolbar { flex-wrap: wrap; }
-.field { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; }
+.field { display: flex; flex-direction: column; max-width: 100%; gap: 3px; color: var(--muted); font-size: 11px; }
 .field input, .field select { color: var(--text); min-width: 0; }
 #device, #baud { font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
 #device { min-width: 9rem; }
 .check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 
-.status { color: var(--muted); min-height: 36px; }
+.status { color: var(--muted); min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .status #status-text { color: var(--text); }
 #note { color: var(--warn); }
 .spacer { flex: 1; }
@@ -114,14 +121,15 @@ input:focus, select:focus, button:focus-visible {
 
 #stage {
   position: relative;
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 min(5rem, 20%);
+  overflow: hidden;
   background: #0e1116;
 }
 
-#term, .alt { height: 100%; width: 100%; }
-#term { padding: 6px 8px 8px; }
+#term { position: absolute; inset: 6px 8px 8px; }
 .alt {
+  height: 100%;
+  width: 100%;
   margin: 0;
   overflow: auto;
   padding: 12px 14px;
@@ -154,9 +162,13 @@ input:focus, select:focus, button:focus-visible {
   text-align: center;
 }
 
-footer { border-bottom: 0; border-top: 1px solid var(--line); }
-footer #line { flex: 1; font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
+footer { flex: none; border-bottom: 0; border-top: 1px solid var(--line); }
+footer #line { flex: 1; min-width: 0; font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
 .hint { color: var(--muted); white-space: nowrap; }
+
+@media (max-width: 600px) {
+  footer .hint { display: none; }
+}
 
 .xterm { height: 100%; }
 .xterm-viewport { background: #0e1116 !important; }

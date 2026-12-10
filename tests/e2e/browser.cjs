@@ -1,4 +1,4 @@
-// Minimal Chromium DevTools pipe driver. One JSON expression/result per line, no npm packages.
+// Chromium DevTools pipe driver. Each line is a JS expression or a viewport size.
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const [chrome, profile, url] = process.argv.slice(2);
@@ -35,8 +35,16 @@ browser.on("exit", code => process.exit(code || 0));
   console.log("ready");
   for await (const line of createInterface({ input: process.stdin })) {
     try {
+      const request = JSON.parse(line);
+      if (typeof request !== "string") {
+        await call("Emulation.setDeviceMetricsOverride", {
+          width: request.width, height: request.height, deviceScaleFactor: 1, mobile: false,
+        });
+        console.log(JSON.stringify({ value: null }));
+        continue;
+      }
       const { result, exceptionDetails } = await call("Runtime.evaluate", {
-        expression: JSON.parse(line), awaitPromise: true, returnByValue: true,
+        expression: request, awaitPromise: true, returnByValue: true,
       });
       if (exceptionDetails) throw Error(exceptionDetails.exception?.description || exceptionDetails.text);
       console.log(JSON.stringify({ value: result.value ?? null }));

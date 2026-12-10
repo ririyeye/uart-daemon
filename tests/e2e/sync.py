@@ -133,6 +133,34 @@ def run():
             until("!state.awaitingBacklog && !state.loadingHistory")
 
         until("typeof state==='object' && state.booted && !state.rendering")
+        # Resize the same live page: xterm initially has the fullscreen rows/cols.
+        original_size = js("({width: innerWidth, height: innerHeight})")
+        for view in ("terminal", "log", "hex"):
+            mode(view)
+            for width, height in ((1920, 1080), (1024, 480), (420, 320), (1366, 768)):
+                js({"width": width, "height": height})
+                js("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                layout = js("""(() => {
+                    const rect = s => document.querySelector(s).getBoundingClientRect();
+                    const page = document.scrollingElement, stage = rect('#stage'), footer = rect('footer');
+                    const panel = rect(state.mode === 'terminal' ? '.xterm-viewport' :
+                        state.mode === 'log' ? '#log-view' : '#hex-view');
+                    const screen = rect('.xterm-screen');
+                    return {
+                        pageFits: page.scrollHeight === innerHeight && page.scrollWidth === innerWidth,
+                        anchored: rect('header').top === 0 && footer.bottom === innerHeight &&
+                            stage.height > 0 && stage.bottom === footer.top,
+                        sendVisible: rect('#eol').left >= 0 && rect('#line').width > 0 &&
+                            rect('#send').right <= innerWidth,
+                        panelFits: panel.height > 0 && panel.top >= stage.top && panel.bottom <= stage.bottom,
+                        terminalFits: state.mode !== 'terminal' || (screen.bottom <= panel.bottom + 1 &&
+                            panel.bottom - screen.bottom < screen.height / term.rows + 1 &&
+                            screen.right <= panel.right + 1)
+                    };
+                })()""")
+                assert all(layout.values()), (width, height, view, layout)
+        js(original_size)
+        print("PASS: fullscreen/windowed resize keeps all three views and the send bar within the viewport")
         mode("log")
         assert logrows() == seq(1051, 1850)
         js("""window.realFetch=window.fetch;window.fetch=(...a)=>String(a[0]).startsWith('/api/lines?')

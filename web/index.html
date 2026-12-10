@@ -8,105 +8,107 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span class="mark" aria-hidden="true"></span>
-      <div>
-        <strong>串口采集</strong>
-        <em>打开页面就会载入最近的记录</em>
+  <div class="controls">
+    <header>
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div>
+          <strong>串口采集</strong>
+          <em>打开页面就会载入最近的记录</em>
+        </div>
       </div>
-    </div>
-    <div class="modes" role="tablist">
-      <button type="button" data-mode="terminal" class="on">终端</button>
-      <button type="button" data-mode="log">日志</button>
-      <button type="button" data-mode="hex">Hex</button>
-    </div>
-  </header>
+      <div class="modes" role="tablist">
+        <button type="button" data-mode="terminal" class="on">终端</button>
+        <button type="button" data-mode="log">日志</button>
+        <button type="button" data-mode="hex">Hex</button>
+      </div>
+    </header>
 
-  <section class="toolbar">
-    <label class="field">
-      <span>串口</span>
-      <select id="device">
-        <option value="">正在扫描…</option>
-      </select>
-    </label>
-    <button id="refresh" type="button" title="重新扫描串口">刷新</button>
-    <label class="field">
-      <span>波特率</span>
-      <input id="baud" list="baud-list" inputmode="numeric" value="115200" autocomplete="off">
-      <datalist id="baud-list">
-        <option value="9600"></option>
-        <option value="19200"></option>
-        <option value="38400"></option>
-        <option value="57600"></option>
-        <option value="115200"></option>
-        <option value="230400"></option>
-        <option value="460800"></option>
-        <option value="921600"></option>
-        <option value="1000000"></option>
-        <option value="1500000"></option>
-        <option value="2000000"></option>
-        <option value="3000000"></option>
-      </datalist>
-    </label>
-    <label class="field">
-      <span>数据位</span>
-      <select id="bits">
-        <option>8</option>
-        <option>7</option>
-        <option>6</option>
-        <option>5</option>
-      </select>
-    </label>
-    <label class="field">
-      <span>校验</span>
-      <select id="parity">
-        <option value="none">无</option>
-        <option value="even">偶</option>
-        <option value="odd">奇</option>
-      </select>
-    </label>
-    <label class="field">
-      <span>停止位</span>
-      <select id="stop">
-        <option value="1">1</option>
-        <option value="2">2</option>
-      </select>
-    </label>
-    <label class="field">
-      <span>流控</span>
-      <select id="flow">
-        <option value="none">无</option>
-        <option value="hardware">硬件</option>
-        <option value="software">软件</option>
-      </select>
-    </label>
-    <label class="check" title="默认拉低，避免部分板卡一打开串口就复位">
-      <input id="dtr" type="checkbox"> DTR
-    </label>
-    <label class="check" title="默认拉低">
-      <input id="rts" type="checkbox"> RTS
-    </label>
-    <label class="field">
-      <span>记录</span>
-      <select id="session">
-        <option value="latest">最近 / 当前</option>
-      </select>
-    </label>
-    <button id="port" class="primary" type="button" title="按当前参数打开串口">打开</button>
-  </section>
+    <section class="toolbar">
+      <label class="field">
+        <span>串口</span>
+        <select id="device">
+          <option value="">正在扫描…</option>
+        </select>
+      </label>
+      <button id="refresh" type="button" title="重新扫描串口">刷新</button>
+      <label class="field">
+        <span>波特率</span>
+        <input id="baud" list="baud-list" inputmode="numeric" value="115200" autocomplete="off">
+        <datalist id="baud-list">
+          <option value="9600"></option>
+          <option value="19200"></option>
+          <option value="38400"></option>
+          <option value="57600"></option>
+          <option value="115200"></option>
+          <option value="230400"></option>
+          <option value="460800"></option>
+          <option value="921600"></option>
+          <option value="1000000"></option>
+          <option value="1500000"></option>
+          <option value="2000000"></option>
+          <option value="3000000"></option>
+        </datalist>
+      </label>
+      <label class="field">
+        <span>数据位</span>
+        <select id="bits">
+          <option>8</option>
+          <option>7</option>
+          <option>6</option>
+          <option>5</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>校验</span>
+        <select id="parity">
+          <option value="none">无</option>
+          <option value="even">偶</option>
+          <option value="odd">奇</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>停止位</span>
+        <select id="stop">
+          <option value="1">1</option>
+          <option value="2">2</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>流控</span>
+        <select id="flow">
+          <option value="none">无</option>
+          <option value="hardware">硬件</option>
+          <option value="software">软件</option>
+        </select>
+      </label>
+      <label class="check" title="默认拉低，避免部分板卡一打开串口就复位">
+        <input id="dtr" type="checkbox"> DTR
+      </label>
+      <label class="check" title="默认拉低">
+        <input id="rts" type="checkbox"> RTS
+      </label>
+      <label class="field">
+        <span>记录</span>
+        <select id="session">
+          <option value="latest">最近 / 当前</option>
+        </select>
+      </label>
+      <button id="port" class="primary" type="button" title="按当前参数打开串口">打开</button>
+    </section>
 
-  <section class="status">
-    <span id="dot" class="dot"></span>
-    <span id="status-text">正在连接…</span>
-    <span id="counters"></span>
-    <span id="note"></span>
-    <button id="latest-window" type="button" hidden>返回最新</button>
-    <span class="spacer"></span>
-    <label class="check"><input id="show-tx" type="checkbox"> 终端显示发送</label>
-    <button id="clear" type="button" title="只清终端画面，不删数据库">清屏</button>
-    <button id="download" type="button">下载日志</button>
-  </section>
+    <section class="status">
+      <span id="dot" class="dot"></span>
+      <span id="status-text">正在连接…</span>
+      <span id="counters"></span>
+      <span id="note"></span>
+      <button id="latest-window" type="button" hidden>返回最新</button>
+      <span class="spacer"></span>
+      <label class="check"><input id="show-tx" type="checkbox"> 终端显示发送</label>
+      <button id="clear" type="button" title="只清终端画面，不删数据库">清屏</button>
+      <button id="download" type="button">下载日志</button>
+    </section>
+  </div>
 
   <div id="stage">
     <div id="term"></div>

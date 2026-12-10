@@ -117,8 +117,10 @@ term.onBinary((data) => {
 
 loadPrefs();
 applyMode();
-fitSoon();
-window.addEventListener("resize", fitSoon);
+// Toolbar wrapping and status updates can resize the terminal without a window resize.
+new ResizeObserver(() => {
+  if (state.mode === "terminal" && termEl.clientHeight > 0) fit.fit();
+}).observe(termEl);
 connect();
 refreshPorts();
 refreshSessions();
@@ -134,7 +136,6 @@ document.querySelectorAll(".modes button").forEach((button) => {
     savePrefs();
     applyMode();
     paint(true);
-    fitSoon();
   });
 });
 
@@ -815,13 +816,6 @@ function setBusy(busy) {
 }
 
 syncPortButton();
-
-function fitSoon() {
-  requestAnimationFrame(() => {
-    if (state.mode !== "terminal") return;
-    try { fit.fit(); } catch (err) { /* 容器还没尺寸时忽略 */ }
-  });
-}
 
 function trimChunks() {
   if (state.chunkBytes > state.chunkBudget && state.pinned && state.mode === "terminal") {
