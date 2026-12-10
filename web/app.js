@@ -4,6 +4,7 @@ const PREF = "uart-daemon-prefs-v1";
 const deviceSel = document.getElementById("device");
 let preferredDevice = "";
 let lastPortKey = "";
+let knownPorts = [];
 const baudInput = document.getElementById("baud");
 const bitsSel = document.getElementById("bits");
 const paritySel = document.getElementById("parity");
@@ -36,8 +37,16 @@ const state = {
   connected: false,
   booted: false,
   followLive: true,
+  viewDevice: "",
+  liveSessionId: null,
   viewedId: null,
   viewed: null,
+  historyLines: [],
+  historyHasMore: false,
+  showMarker: false,
+  loadingHistory: false,
+  rendering: false,
+  renderedChunkId: 0,
   active: false,
   activeSession: null,
   error: "",
@@ -68,6 +77,12 @@ const term = new Terminal({
 const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(termEl);
+term.onScroll(() => {
+  const buffer = term.buffer.active;
+  if (state.rendering || state.loadingHistory || !state.historyHasMore) return;
+  if (buffer.baseY === 0 || buffer.viewportY > 0) return;
+  loadOlderHistory();
+});
 term.onData((data) => {
   if (!canSend() || !data) return;
   send({ t: "write_text", text: data });
@@ -132,7 +147,12 @@ sessionSel.addEventListener("change", () => {
     send({ t: "subscribe", session_id: state.viewedId, max_bytes: TAIL });
   }
 });
-for (const el of [deviceSel, baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox, eolSel]) {
+deviceSel.addEventListener("change", () => {
+  savePrefs();
+  applyPortFrame(deviceSel.value);
+  viewDevice(deviceSel.value);
+});
+for (const el of [baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox, eolSel]) {
   el.addEventListener("change", savePrefs);
 }
 
@@ -193,7 +213,12 @@ function onMessage(msg) {
 function applyBacklog(msg) {
   state.booted = true;
   state.viewed = msg.session || null;
-  state.viewedId = msg.session ? msg.session.id : null;
+  state.viewDevice = msg.device || (msg.session && msg.session.device) || state.viewDevice;
+  state.showMarker = !!msg.show_marker;
+  state.liveSessionId = state.showMarker && msg.session ? msg.session.id : null;
+  state.viewedId = state.liveSessionId;
+  state.historyLines = msg.history_lines || [];
+  state.historyHasMore = !!msg.history_has_more;
   state.chunks = (msg.chunks || []).map(decodeChunk);
   state.lines = msg.lines || [];
   state.lastChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
@@ -201,9 +226,13 @@ function applyBacklog(msg) {
   state.baseOffset = Number(msg.base_offset || 0);
   state.truncated = !!msg.truncated;
   state.clearedBefore = 0;
-  if (msg.active_session_id && msg.session && msg.active_session_id === msg.session.id) {
+  if (msg.session && msg.active_session_id && msg.active_session_id === msg.session.id) {
     state.active = true;
     state.activeSession = msg.session;
+  }
+  if (state.viewDevice && [...deviceSel.options].some((opt) => opt.value === state.viewDevice)) {
+    deviceSel.value = state.viewDevice;
+    preferredDevice = state.viewDevice;
   }
   paint(true);
   renderStatus();
@@ -211,14 +240,15 @@ function applyBacklog(msg) {
 }
 
 function appendChunk(msg) {
-  if (!state.viewedId || msg.session_id !== state.viewedId) return;
+  if (!state.liveSessionId || msg.session_id !== state.liveSessionId) return;
   if (msg.id <= state.lastChunkId) return;
   const chunk = decodeChunk(msg);
   state.chunks.push(chunk);
   state.lastChunkId = chunk.id;
   trimChunks();
-  if (state.mode === "terminal" && chunk.id > state.clearedBefore && (state.showTx || chunk.dir === "rx")) {
+  if (!state.rendering && state.mode === "terminal" && chunk.id > state.renderedChunkId && (state.showTx || chunk.dir === "rx")) {
     term.write(chunk.bytes);
+    state.renderedChunkId = chunk.id;
   }
   if (state.mode === "hex") renderHex();
   updateEmpty();
@@ -226,7 +256,7 @@ function appendChunk(msg) {
 }
 
 function appendLines(msg) {
-  if (!state.viewedId || msg.session_id !== state.viewedId) return;
+  if (!state.liveSessionId || msg.session_id !== state.liveSessionId) return;
   let changed = false;
   for (const line of msg.lines || []) {
     if (line.id <= state.lastLineId) continue;
@@ -245,9 +275,8 @@ function onSession(msg) {
   else if (!msg.active) state.activeSession = null;
   if (msg.error) state.error = msg.error;
   else if (msg.active) state.error = "";
-  if (msg.active && msg.session && state.followLive && msg.session.id !== state.viewedId) {
-    state.viewedId = msg.session.id;
-    send({ t: "subscribe", session_id: msg.session.id, max_bytes: TAIL });
+  if (msg.active && msg.session && state.followLive && devKey(msg.session.device) !== devKey(state.viewDevice)) {
+    viewDevice(msg.session.device);
   }
   renderStatus();
   refreshSessions();
@@ -260,25 +289,115 @@ function paint(rebuildTerminal) {
   updateEmpty();
 }
 
-function renderTerminal() {
+function renderTerminal(options) {
+  const stick = !options || options.stick !== false;
+  const scrollToLine = options && Number.isFinite(options.scrollToLine) ? options.scrollToLine : null;
   const parts = [];
   for (const chunk of state.chunks) {
     if (chunk.id <= state.clearedBefore) continue;
     if (!state.showTx && chunk.dir === "tx") continue;
     parts.push(chunk.bytes);
   }
+  const includedMax = parts.length ? state.chunks[state.chunks.length - 1].id : 0;
+  state.rendering = true;
   term.reset();
-  const bytes = concat(parts);
-  if (bytes.length) term.write(bytes, () => term.scrollToBottom());
+  const finish = () => {
+    const extra = [];
+    for (const chunk of state.chunks) {
+      if (chunk.id <= includedMax || chunk.id <= state.clearedBefore) continue;
+      if (!state.showTx && chunk.dir === "tx") continue;
+      extra.push(chunk.bytes);
+    }
+    const place = () => {
+      state.renderedChunkId = state.chunks.reduce((max, chunk) => Math.max(max, chunk.id), 0);
+      state.rendering = false;
+      if (scrollToLine != null) term.scrollToLine(scrollToLine);
+      else if (stick) term.scrollToBottom();
+    };
+    if (extra.length) term.write(concat(extra), place);
+    else place();
+  };
+  const live = concat(parts);
+  const history = historyText();
+  const afterHistory = () => {
+    if (live.length) term.write(live, finish);
+    else finish();
+  };
+  if (history) term.write(history, afterHistory);
+  else afterHistory();
+}
+
+function historyText() {
+  let text = "";
+  for (const line of state.historyLines) {
+    if (!state.showTx && line.dir === "tx") continue;
+    text += line.text + "\r\n";
+  }
+  if (state.showMarker) text += "\x1b[90m—— 以上是历史数据 ——\x1b[0m\r\n";
+  return text;
+}
+
+function viewDevice(path) {
+  if (!path) return;
+  state.viewDevice = path;
+  state.historyLines = [];
+  state.historyHasMore = false;
+  state.chunks = [];
+  state.lines = [];
+  state.showMarker = false;
+  state.liveSessionId = null;
+  state.viewedId = null;
+  state.followLive = devKey(path) === devKey(state.activeSession && state.activeSession.device);
+  term.reset();
+  send({ t: "subscribe_device", device: path, max_bytes: TAIL });
+}
+
+async function loadOlderHistory() {
+  if (state.loadingHistory || !state.historyHasMore || !state.viewDevice || !state.historyLines.length) return;
+  const oldest = state.historyLines[0].id;
+  state.loadingHistory = true;
+  try {
+    const query = new URLSearchParams({
+      device: state.viewDevice,
+      before_id: String(oldest),
+      limit: "1000",
+    });
+    if (state.liveSessionId) query.set("exclude_session", String(state.liveSessionId));
+    const res = await fetch("/api/lines?" + query.toString());
+    const body = await res.json();
+    const older = body.lines || [];
+    if (!older.length) {
+      state.historyHasMore = false;
+      return;
+    }
+    const added = older.length;
+    state.historyLines = older.concat(state.historyLines);
+    state.historyHasMore = !!body.has_more;
+    renderTerminal({ stick: false, scrollToLine: added });
+    if (state.mode === "log") renderLog();
+  } catch (err) {
+    setError(String(err));
+  } finally {
+    state.loadingHistory = false;
+  }
+}
+
+function devKey(path) {
+  if (!path) return "";
+  const parts = String(path).split("/").filter(Boolean);
+  return parts[parts.length - 1] || "";
 }
 
 function renderLog() {
   const stick = nearBottom(logEl);
-  const lines = state.lines.map((line) => {
+  const format = (line) => {
     const dir = (line.dir === "tx" ? "TX" : "RX") + (line.broken ? "*" : "");
     return `${fmtNs(line.start_wall_ns)}  ${dir}  #${line.start_chunk_id}:${line.start_off}..#${line.end_chunk_id}:${line.end_off}  ${line.text}`;
-  });
-  logEl.textContent = lines.join("\n");
+  };
+  const parts = state.historyLines.map(format);
+  if (state.showMarker) parts.push("—— 以上是历史数据 ——");
+  parts.push(...state.lines.map(format));
+  logEl.textContent = parts.join("\n");
   if (stick) logEl.scrollTop = logEl.scrollHeight;
 }
 
@@ -375,8 +494,7 @@ async function openPort() {
     }
     state.error = "";
     state.followLive = true;
-    state.viewedId = body.session.id;
-    send({ t: "subscribe", session_id: body.session.id, max_bytes: TAIL });
+    viewDevice(body.session.device);
     term.focus();
   } catch (err) {
     setError(String(err));
@@ -421,6 +539,7 @@ async function refreshPorts() {
 }
 
 function fillPorts(ports) {
+  knownPorts = ports;
   const key = ports.map((port) => `${port.path}|${port.label}`).join("\n");
   const wanted = deviceSel.value || preferredDevice;
   if (key === lastPortKey && [...deviceSel.options].some((opt) => opt.value === wanted)) return;
@@ -507,6 +626,18 @@ function applyMode() {
 function syncSessionSelect() {
   const want = state.followLive ? "latest" : String(state.viewedId || "latest");
   if ([...sessionSel.options].some((opt) => opt.value === want)) sessionSel.value = want;
+}
+
+function applyPortFrame(path) {
+  const port = knownPorts.find((item) => item.path === path);
+  if (!port || port.baud == null) return;
+  baudInput.value = port.baud;
+  if (port.data_bits) bitsSel.value = String(port.data_bits);
+  if (port.parity) paritySel.value = port.parity;
+  if (port.stop_bits) stopSel.value = port.stop_bits;
+  if (port.flow) flowSel.value = port.flow;
+  dtrBox.checked = !!port.dtr;
+  rtsBox.checked = !!port.rts;
 }
 
 function setError(message) {

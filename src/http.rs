@@ -115,13 +115,28 @@ async fn ports(State(app): State<App>) -> Json<Value> {
             );
         }
     }
+    let saved = app.db().list_saved_ports().unwrap_or_default();
     Json(json!({
         "ok": true,
-        "ports": listed.into_iter().map(|port| json!({
-            "name": port.name,
-            "path": port.path,
-            "label": port.label,
-        })).collect::<Vec<_>>(),
+        "ports": listed.into_iter().map(|port| {
+            let mut item = json!({
+                "name": port.name,
+                "path": port.path,
+                "label": port.label,
+            });
+            if let Some(row) = saved.iter().find(|row| {
+                row.device == port.path || crate::ports::short_name(&row.device) == port.name
+            }) {
+                item["baud"] = json!(row.baud);
+                item["data_bits"] = json!(row.data_bits);
+                item["parity"] = json!(row.parity);
+                item["stop_bits"] = json!(row.stop_bits);
+                item["flow"] = json!(row.flow);
+                item["dtr"] = json!(row.dtr);
+                item["rts"] = json!(row.rts);
+            }
+            item
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -355,6 +370,24 @@ async fn handle_text(
         "subscribe_latest" => {
             send_backlog(app, socket, live, sub, BacklogTarget::Latest, max_bytes).await?;
         }
+        "subscribe_device" => {
+            let Some(device) = msg.device.clone() else {
+                socket
+                    .send(Message::Text(error_text("缺少 device")))
+                    .await
+                    .map_err(|_| ())?;
+                return Ok(());
+            };
+            send_backlog(
+                app,
+                socket,
+                live,
+                sub,
+                BacklogTarget::Device(device),
+                max_bytes,
+            )
+            .await?;
+        }
         "subscribe" => {
             let Some(session_id) = msg.session_id else {
                 socket
@@ -432,14 +465,18 @@ async fn send_backlog(
         };
     let payload = serde_json::to_string(&backlog_json(&loaded)).map_err(|_| ())?;
     socket.send(Message::Text(payload)).await.map_err(|_| ())?;
-    if let Some(session) = &loaded.session {
-        let last_chunk_id = loaded.chunks.last().map(|chunk| chunk.id).unwrap_or(0);
-        let last_line_id = loaded.lines.last().map(|line| line.id).unwrap_or(0);
-        *sub = Some(Sub {
-            session_id: session.id,
-            last_chunk_id,
-            last_line_id,
-        });
+    if loaded.show_marker {
+        if let Some(session) = &loaded.session {
+            let last_chunk_id = loaded.chunks.last().map(|chunk| chunk.id).unwrap_or(0);
+            let last_line_id = loaded.lines.last().map(|line| line.id).unwrap_or(0);
+            *sub = Some(Sub {
+                session_id: session.id,
+                last_chunk_id,
+                last_line_id,
+            });
+        } else {
+            *sub = None;
+        }
     } else {
         *sub = None;
     }
@@ -538,21 +575,33 @@ fn load_chunks(app: &App, query: &ChunkQuery) -> Result<Value, ApiError> {
 
 fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
     let db = app.db();
-    let limit = query.limit.unwrap_or(crate::db::TAIL_LINES).clamp(1, 5000);
+    let limit = query
+        .limit
+        .unwrap_or(crate::db::HISTORY_LINES)
+        .clamp(1, 5000);
+    if let Some(device) = &query.device {
+        let page = db
+            .history_lines(device, query.before_id, query.exclude_session, limit)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        return Ok(json!({
+            "ok": true,
+            "device": device,
+            "has_more": page.has_more,
+            "lines": page.lines.iter().map(line_json).collect::<Vec<_>>(),
+        }));
+    }
+    let Some(session_id) = query.session_id else {
+        return Err(ApiError::bad("需要 session_id 或 device"));
+    };
     let rows = if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
-        db.lines_overlapping(
-            query.session_id,
-            parse_ns(from_ns)?,
-            parse_ns(to_ns)?,
-            limit,
-        )
+        db.lines_overlapping(session_id, parse_ns(from_ns)?, parse_ns(to_ns)?, limit)
     } else {
-        db.lines_tail(query.session_id, limit)
+        db.lines_tail(session_id, limit)
     }
     .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(json!({
         "ok": true,
-        "session_id": query.session_id,
+        "session_id": session_id,
         "lines": rows.iter().map(line_json).collect::<Vec<_>>(),
     }))
 }
@@ -707,6 +756,10 @@ fn backlog_json(backlog: &Backlog) -> Value {
         "t": "backlog",
         "reset": true,
         "active_session_id": backlog.active_session_id,
+        "device": backlog.device,
+        "show_marker": backlog.show_marker,
+        "history_has_more": backlog.history_has_more,
+        "history_lines": backlog.history_lines.iter().map(line_json).collect::<Vec<_>>(),
         "session": session,
         "truncated": backlog.truncated,
         "base_offset": backlog.base_offset,
@@ -834,6 +887,7 @@ impl WriteBody {
 #[derive(Deserialize)]
 struct ClientMsg {
     t: String,
+    device: Option<String>,
     session_id: Option<i64>,
     max_bytes: Option<usize>,
     text: Option<String>,
@@ -855,7 +909,10 @@ struct ChunkQuery {
 
 #[derive(Deserialize)]
 struct LineQuery {
-    session_id: i64,
+    session_id: Option<i64>,
+    device: Option<String>,
+    before_id: Option<i64>,
+    exclude_session: Option<i64>,
     limit: Option<usize>,
     from_ns: Option<String>,
     to_ns: Option<String>,
@@ -1011,13 +1068,12 @@ mod tests {
         let payload: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(payload["t"], "backlog");
         assert_eq!(payload["session"]["id"], session.id);
-        let b64 = payload["chunks"][0]["b64"].as_str().unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .unwrap();
-        assert_eq!(bytes, b"hi\n");
-        assert_eq!(payload["lines"][0]["text"], "hi");
-        assert_eq!(payload["lines"][0]["start_wall_ns"], "1700000000123456789");
+        assert_eq!(payload["show_marker"], false);
+        assert_eq!(payload["history_lines"][0]["text"], "hi");
+        assert_eq!(
+            payload["history_lines"][0]["start_wall_ns"],
+            "1700000000123456789"
+        );
 
         let _ = stop_tx.send(());
         server.await.unwrap();

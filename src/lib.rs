@@ -119,6 +119,20 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
             session.baud,
             session.frame()
         );
+    } else if let Some(saved) = app.db().load_last_port()? {
+        if std::path::Path::new(&saved.device).exists() {
+            match app.open(saved.to_config()) {
+                Ok(session) => println!(
+                    "串口         恢复 {} @ {} {}",
+                    session.device,
+                    session.baud,
+                    session.frame()
+                ),
+                Err(err) => println!("串口         上次的 {} 打不开: {err}", saved.device),
+            }
+        } else {
+            println!("串口         上次的 {} 不在，等网页里再选", saved.device);
+        }
     } else {
         println!("串口         未打开，在网页里选择");
     }
@@ -132,7 +146,10 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
         .with_context(|| format!("监听 {addr} 失败"))?;
     let bound = listener.local_addr()?;
     println!("uart-daemon  http://{bound}/");
-    println!("数据库       {}", db_path.display());
+    println!(
+        "数据库       {}（上限 4GB，超出后从最早的记录删除约 500MB）",
+        db_path.display()
+    );
     if !bound.ip().is_loopback() {
         println!("警告         监听地址不是本机回环，服务没有鉴权，同网段可以读写串口");
     }

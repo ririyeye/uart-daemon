@@ -5,12 +5,15 @@
 //! - `lines`：从 chunk 切出来的文本索引。`text` 是有损 UTF-8。
 //!   内容字节是 `[start_off, end_off)`，不含换行；`break_*` 指向 `\n` 或 `\r`。
 //!   同一行可以跨多个 chunk。用 [`reconstruct_line`] 能把原文切回来。
+//! - 库文件加上 WAL 超过 [`MAX_DB_BYTES`] 时，按 `chunks.id` 从最早的记录删掉约
+//!   [`PRUNE_BYTES`] 的原始字节，并删掉指向这些字节的文本行。写入不中断。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use tracing::{info, warn};
 
 use crate::config::PortConfig;
 use crate::linebuf::{Dir, FinishedLine};
@@ -26,6 +29,16 @@ const SESSION_COLS: &str = "id, device, baud, data_bits, parity, stop_bits, flow
 pub const DEFAULT_TAIL_BYTES: usize = 256 * 1024;
 pub const MAX_TAIL_BYTES: usize = 2 * 1024 * 1024;
 pub const TAIL_LINES: usize = 800;
+pub const HISTORY_LINES: usize = 1000;
+
+/// 数据库文件、WAL、共享内存加在一起的上限。
+pub const MAX_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 触顶之后一次删掉的最早原始字节。留出一段空页，避免每写一条就删一次。
+pub const PRUNE_BYTES: u64 = 500 * 1024 * 1024;
+/// 检查点之后 WAL 文件最多留这么大。
+const WAL_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
+/// 已经很大的旧库不做整库 VACUUM，避免启动时再占一倍磁盘。
+const RECLAIM_REWRITE_LIMIT: u64 = 512 * 1024 * 1024;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -77,7 +90,37 @@ CREATE TABLE IF NOT EXISTS lines (
 );
 CREATE INDEX IF NOT EXISTS idx_lines_session ON lines(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_lines_time ON lines(session_id, start_wall_ns, end_wall_ns);
+CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device);
+
+CREATE TABLE IF NOT EXISTS saved_port (
+    device          TEXT PRIMARY KEY,
+    baud            INTEGER NOT NULL,
+    data_bits       INTEGER NOT NULL,
+    parity          TEXT    NOT NULL,
+    stop_bits       TEXT    NOT NULL,
+    flow            TEXT    NOT NULL,
+    dtr             INTEGER NOT NULL,
+    rts             INTEGER NOT NULL,
+    is_last         INTEGER NOT NULL DEFAULT 0,
+    updated_wall_ns INTEGER NOT NULL
+);
 "#;
+
+const MIGRATE_V1_TO_V2: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device);
+CREATE TABLE IF NOT EXISTS saved_port (
+    device          TEXT PRIMARY KEY,
+    baud            INTEGER NOT NULL,
+    data_bits       INTEGER NOT NULL,
+    parity          TEXT    NOT NULL,
+    stop_bits       TEXT    NOT NULL,
+    flow            TEXT    NOT NULL,
+    dtr             INTEGER NOT NULL,
+    rts             INTEGER NOT NULL,
+    is_last         INTEGER NOT NULL DEFAULT 0,
+    updated_wall_ns INTEGER NOT NULL
+);
+";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
@@ -158,37 +201,62 @@ pub struct ChunkWindow {
 pub struct Db {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
+    path: PathBuf,
+    max_bytes: u64,
+    prune_bytes: u64,
 }
 
 impl Db {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_limited(path, MAX_DB_BYTES, PRUNE_BYTES)
+    }
+
+    fn open_limited(path: &Path, max_bytes: u64, prune_bytes: u64) -> anyhow::Result<Self> {
+        if max_bytes < 64 * 1024 {
+            anyhow::bail!("数据库上限至少为 64KB");
+        }
+        if prune_bytes == 0 || prune_bytes >= max_bytes {
+            anyhow::bail!("每次删除的大小必须小于数据库上限");
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
             }
         }
+        let new_file = std::fs::metadata(path)
+            .map(|meta| meta.len() == 0)
+            .unwrap_or(true);
         let writer = Connection::open(path)
             .with_context(|| format!("打开数据库失败: {}", path.display()))?;
+        // 必须在第一笔写入之前设置，已经有数据的库改由 try_enable_incremental 处理。
+        if new_file {
+            writer
+                .execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                .context("设置增量回收失败")?;
+        }
         tune(&writer, true)?;
         let version: i64 = writer
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .context("读取数据库版本失败")?;
-        if version == 0 {
-            writer.execute_batch(SCHEMA).context("创建数据库表失败")?;
-            writer
-                .execute_batch("PRAGMA user_version = 1")
-                .context("写入数据库版本失败")?;
-        } else if version != 1 {
-            anyhow::bail!("数据库版本 {version} 与当前程序不兼容: {}", path.display());
-        }
+        migrate(&writer, version).with_context(|| format!("升级数据库失败: {}", path.display()))?;
+        try_enable_incremental(&writer, path)?;
+        apply_page_cap(&writer, max_bytes)?;
         let reader = Connection::open(path)
             .with_context(|| format!("打开数据库失败: {}", path.display()))?;
         tune(&reader, false)?;
-        Ok(Self {
+        let db = Self {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
-        })
+            path: path.to_path_buf(),
+            max_bytes,
+            prune_bytes,
+        };
+        {
+            let mut conn = db.writer();
+            db.ensure_capacity(&mut conn, 0)?;
+        }
+        Ok(db)
     }
 
     pub fn insert_session(&self, cfg: &PortConfig, ts: Stamp) -> anyhow::Result<SessionRow> {
@@ -281,6 +349,9 @@ impl Db {
             anyhow::bail!("空数据不入库");
         }
         let mut conn = self.writer();
+        // 原始字节之外，文本行还会再占一份差不多的空间。
+        let incoming = (data.len() as u64).saturating_mul(2).saturating_add(8192);
+        self.ensure_capacity(&mut conn, incoming)?;
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO chunks (session_id, dir, ts_wall_ns, ts_mono_ns, data, source)
@@ -327,6 +398,12 @@ impl Db {
             return Ok(Vec::new());
         }
         let mut conn = self.writer();
+        let incoming = finished
+            .iter()
+            .map(|line| line.text.len() as u64 + 128)
+            .sum::<u64>()
+            .saturating_add(4096);
+        self.ensure_capacity(&mut conn, incoming)?;
         let tx = conn.transaction()?;
         let mut lines = Vec::with_capacity(finished.len());
         for line in finished {
@@ -472,6 +549,150 @@ impl Db {
     fn reader(&self) -> MutexGuard<'_, Connection> {
         self.reader.lock().unwrap_or_else(|err| err.into_inner())
     }
+
+    /// 文件加上 WAL 到了上限，并且空页不够这次写入，就从最小的 `chunks.id` 开始删。
+    fn ensure_capacity(&self, conn: &mut Connection, incoming: u64) -> anyhow::Result<()> {
+        let need = incoming.saturating_add(reserve_bytes(self.prune_bytes));
+        for _ in 0..32 {
+            let total = stored_bytes(&self.path);
+            if total.saturating_add(incoming) < self.max_bytes {
+                return Ok(());
+            }
+            let freelist = freelist_bytes(conn)?;
+            let room = freelist.saturating_add(self.max_bytes.saturating_sub(total));
+            if room >= need {
+                return Ok(());
+            }
+            checkpoint_truncate(conn)?;
+            let total = stored_bytes(&self.path);
+            if total.saturating_add(incoming) < self.max_bytes {
+                return Ok(());
+            }
+            let freelist = freelist_bytes(conn)?;
+            let room = freelist.saturating_add(self.max_bytes.saturating_sub(total));
+            if room >= need {
+                return Ok(());
+            }
+            if self.prune_oldest(conn)? == 0 {
+                warn!(
+                    total,
+                    incoming,
+                    max_bytes = self.max_bytes,
+                    "数据库已到上限，没有更早的记录可以删"
+                );
+                return Ok(());
+            }
+        }
+        warn!(
+            max_bytes = self.max_bytes,
+            "连续清理后数据库仍然超过大小上限"
+        );
+        Ok(())
+    }
+
+    /// 删掉最早的一段原始字节，以及引用这些 chunk 的文本行。
+    /// 已经结束、并且没有剩余字节的会话一并去掉。返回删掉的原始字节数。
+    fn prune_oldest(&self, conn: &mut Connection) -> anyhow::Result<u64> {
+        let total_payload: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM chunks",
+                [],
+                |row| row.get(0),
+            )
+            .context("统计已存字节失败")?;
+        let total_payload = total_payload.max(0) as u64;
+        let protect = protect_bytes(self.max_bytes);
+        if total_payload <= protect {
+            return Ok(0);
+        }
+        let goal = self.prune_bytes.min(total_payload - protect);
+        if goal == 0 {
+            return Ok(0);
+        }
+
+        let (cutoff, removed) = {
+            let mut stmt = conn.prepare(
+                "SELECT id, LENGTH(data) FROM chunks WHERE id > ?1 ORDER BY id LIMIT 8000",
+            )?;
+            let mut last = 0i64;
+            let mut sum = 0u64;
+            let mut cutoff = None;
+            loop {
+                let batch: Vec<(i64, i64)> = {
+                    let mapped = stmt.query_map(params![last], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })?;
+                    mapped.collect::<Result<Vec<_>, _>>()?
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                let mut stop = false;
+                for (id, len) in batch {
+                    let next = sum.saturating_add(len.max(0) as u64);
+                    if total_payload.saturating_sub(next) < protect {
+                        stop = true;
+                        break;
+                    }
+                    last = id;
+                    sum = next;
+                    cutoff = Some(id);
+                    if sum >= goal {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop {
+                    break;
+                }
+            }
+            let Some(cutoff) = cutoff else {
+                return Ok(0);
+            };
+            (cutoff, sum)
+        };
+
+        let tx = conn.transaction().context("开始清理事务失败")?;
+        let deleted_lines = tx.execute(
+            "DELETE FROM lines
+             WHERE start_chunk_id <= ?1
+                OR end_chunk_id <= ?1
+                OR break_chunk_id <= ?1",
+            params![cutoff],
+        )?;
+        let deleted_chunks = tx.execute("DELETE FROM chunks WHERE id <= ?1", params![cutoff])?;
+        let deleted_sessions = tx.execute(
+            "DELETE FROM sessions
+             WHERE ended_wall_ns IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM chunks WHERE chunks.session_id = sessions.id
+               )",
+            [],
+        )?;
+        tx.commit().context("提交清理事务失败")?;
+        reclaim_free_pages(conn)?;
+        info!(
+            removed_bytes = removed,
+            deleted_chunks,
+            deleted_lines,
+            deleted_sessions,
+            max_bytes = self.max_bytes,
+            "数据库达到大小上限，已从最早的记录删除一段"
+        );
+        Ok(removed)
+    }
+}
+
+fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
+    checkpoint_truncate(conn)?;
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if mode != 2 {
+        return Ok(());
+    }
+    if let Err(err) = conn.execute_batch("PRAGMA incremental_vacuum;") {
+        warn!("回收数据库空页失败，后续写入会复用这些空页: {err:#}");
+    }
+    Ok(())
 }
 
 pub fn clamp_tail_bytes(n: Option<usize>) -> usize {
@@ -522,20 +743,334 @@ pub fn reconstruct_line(chunks: &[ChunkRow], line: &LineRow) -> Option<Vec<u8>> 
     }
 }
 
+fn migrate(conn: &Connection, version: i64) -> anyhow::Result<()> {
+    match version {
+        0 => {
+            conn.execute_batch(SCHEMA).context("创建数据库表失败")?;
+            conn.execute_batch("PRAGMA user_version = 2")
+                .context("写入数据库版本失败")?;
+        }
+        1 => {
+            conn.execute_batch(MIGRATE_V1_TO_V2)
+                .context("升级到版本 2 失败")?;
+            conn.execute_batch("PRAGMA user_version = 2")
+                .context("写入数据库版本失败")?;
+        }
+        2 => {}
+        other => anyhow::bail!("数据库版本 {other} 与当前程序不兼容"),
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPort {
+    pub device: String,
+    pub baud: u32,
+    pub data_bits: u8,
+    pub parity: String,
+    pub stop_bits: String,
+    pub flow: String,
+    pub dtr: bool,
+    pub rts: bool,
+}
+
+impl SavedPort {
+    pub fn to_config(&self) -> PortConfig {
+        PortConfig {
+            device: self.device.clone(),
+            baud: self.baud,
+            data_bits: self.data_bits,
+            parity: self.parity.clone(),
+            stop_bits: self.stop_bits.clone(),
+            flow: self.flow.clone(),
+            dtr: self.dtr,
+            rts: self.rts,
+            exclusive: true,
+        }
+    }
+}
+
+pub struct HistoryPage {
+    pub lines: Vec<LineRow>,
+    pub has_more: bool,
+}
+
+impl Db {
+    pub fn save_last_port(&self, cfg: &PortConfig, ts: Stamp) -> anyhow::Result<()> {
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE saved_port SET is_last = 0 WHERE is_last != 0", [])?;
+        tx.execute(
+            "INSERT INTO saved_port (
+                device, baud, data_bits, parity, stop_bits, flow, dtr, rts, is_last, updated_wall_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
+             ON CONFLICT(device) DO UPDATE SET
+                baud = excluded.baud,
+                data_bits = excluded.data_bits,
+                parity = excluded.parity,
+                stop_bits = excluded.stop_bits,
+                flow = excluded.flow,
+                dtr = excluded.dtr,
+                rts = excluded.rts,
+                is_last = 1,
+                updated_wall_ns = excluded.updated_wall_ns",
+            params![
+                cfg.device,
+                cfg.baud as i64,
+                cfg.data_bits as i64,
+                cfg.parity,
+                cfg.stop_bits,
+                cfg.flow,
+                cfg.dtr as i64,
+                cfg.rts as i64,
+                ts.wall_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_last_port(&self) -> anyhow::Result<Option<SavedPort>> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT device, baud, data_bits, parity, stop_bits, flow, dtr, rts
+             FROM saved_port WHERE is_last = 1",
+            [],
+            map_saved_port,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_saved_ports(&self) -> anyhow::Result<Vec<SavedPort>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
+            "SELECT device, baud, data_bits, parity, stop_bits, flow, dtr, rts FROM saved_port",
+        )?;
+        let rows = stmt.query_map([], map_saved_port)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn latest_session_for_device(&self, device: &str) -> anyhow::Result<Option<SessionRow>> {
+        let keys = device_keys(device);
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let mut number = 1;
+        let in_list = keys
+            .iter()
+            .map(|_| {
+                let placeholder = format!("?{number}");
+                number += 1;
+                placeholder
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE device IN ({in_list}) ORDER BY id DESC LIMIT 1"
+        );
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&sql)?;
+        let values = keys.into_iter().map(rusqlite::types::Value::Text);
+        stmt.query_row(rusqlite::params_from_iter(values), map_session)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// 这一路串口在本次打开之前的文本。`before_id` 用来往上翻。
+    pub fn history_lines(
+        &self,
+        device: &str,
+        before_id: Option<i64>,
+        exclude_session: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<HistoryPage> {
+        let limit = limit.clamp(1, 5000);
+        let keys = device_keys(device);
+        if keys.is_empty() {
+            return Ok(HistoryPage {
+                lines: Vec::new(),
+                has_more: false,
+            });
+        }
+        let mut number = 1;
+        let in_list = keys
+            .iter()
+            .map(|_| {
+                let placeholder = format!("?{number}");
+                number += 1;
+                placeholder
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let exclude_slot = number;
+        number += 1;
+        let before_slot = number;
+        number += 1;
+        let limit_slot = number;
+        let sql = format!(
+            "SELECT {LINE_COLS} FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE device IN ({in_list}))
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+               AND (?{before_slot} = 0 OR id < ?{before_slot})
+             ORDER BY id DESC
+             LIMIT ?{limit_slot}"
+        );
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut values: Vec<rusqlite::types::Value> =
+            keys.into_iter().map(rusqlite::types::Value::Text).collect();
+        values.push((exclude_session.unwrap_or(0)).into());
+        values.push((before_id.unwrap_or(0)).into());
+        values.push(((limit + 1) as i64).into());
+        let params = rusqlite::params_from_iter(values);
+        let mut rows = stmt
+            .query_map(params, map_line)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        rows.reverse();
+        Ok(HistoryPage {
+            lines: rows,
+            has_more,
+        })
+    }
+}
+
+fn device_keys(device: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let push = |keys: &mut Vec<String>, value: String| {
+        if !value.is_empty() && !keys.contains(&value) {
+            keys.push(value);
+        }
+    };
+    push(&mut keys, device.to_string());
+    if let Ok(real) = std::fs::canonicalize(device) {
+        push(&mut keys, real.to_string_lossy().into_owned());
+    }
+    let short = crate::ports::short_name(device);
+    if !short.is_empty() && !short.contains('/') {
+        push(&mut keys, format!("/dev/{short}"));
+    }
+    keys
+}
+
+fn map_saved_port(row: &rusqlite::Row<'_>) -> rusqlite::Result<SavedPort> {
+    Ok(SavedPort {
+        device: row.get(0)?,
+        baud: row.get::<_, i64>(1)? as u32,
+        data_bits: row.get::<_, i64>(2)? as u8,
+        parity: row.get(3)?,
+        stop_bits: row.get(4)?,
+        flow: row.get(5)?,
+        dtr: row.get::<_, i64>(6)? != 0,
+        rts: row.get::<_, i64>(7)? != 0,
+    })
+}
+
 fn tune(conn: &Connection, writer: bool) -> anyhow::Result<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
     if writer {
-        conn.execute_batch(
+        // 检查点之后把 WAL 收到 32MB 以内，避免日志文件把磁盘占用撑过上限。
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
-        )?;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA journal_size_limit = {WAL_LIMIT_BYTES};"
+        ))?;
     } else {
         conn.execute_batch("PRAGMA query_only = ON;")?;
     }
     Ok(())
+}
+
+fn apply_page_cap(conn: &Connection, max_bytes: u64) -> anyhow::Result<()> {
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .context("读取页大小失败")?;
+    let page_size = page_size.max(1) as u64;
+    let pages = (max_bytes / page_size).max(1);
+    let applied: i64 = conn
+        .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |row| {
+            row.get(0)
+        })
+        .context("设置数据库页数上限失败")?;
+    if applied as u64 > pages {
+        warn!(
+            limit_pages = pages,
+            applied, "数据库当前比上限大，后续写入会复用删出来的空页"
+        );
+    }
+    Ok(())
+}
+
+fn try_enable_incremental(conn: &Connection, path: &Path) -> anyhow::Result<()> {
+    let mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .context("读取页回收模式失败")?;
+    if mode == 2 {
+        return Ok(());
+    }
+    let size = stored_bytes(path);
+    if size > RECLAIM_REWRITE_LIMIT {
+        info!(
+            bytes = size,
+            "数据库较大，启动时不整库压缩；写满后删除最早的记录并复用空页"
+        );
+        return Ok(());
+    }
+    if let Err(err) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+        warn!("没能改成增量回收，写满后仍删除最早记录并复用空页: {err:#}");
+    }
+    conn.execute_batch("PRAGMA journal_mode = WAL;")
+        .context("恢复 WAL 模式失败")?;
+    Ok(())
+}
+
+fn stored_bytes(path: &Path) -> u64 {
+    file_len(path) + file_len(&sidecar(path, "-wal")) + file_len(&sidecar(path, "-shm"))
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn freelist_bytes(conn: &Connection) -> anyhow::Result<u64> {
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    Ok((page_size.max(1) as u64).saturating_mul(freelist.max(0) as u64))
+}
+
+fn checkpoint_truncate(conn: &Connection) -> anyhow::Result<()> {
+    let (busy, _, _): (i64, i64, i64) = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .context("收缩 WAL 失败")?;
+    if busy != 0 {
+        warn!("WAL 正在被读取，这次没能把日志文件缩掉");
+    }
+    Ok(())
+}
+
+/// 已经顶到上限时，空页低于这个值才再删一段。库还小的时候按本次删除量缩小。
+fn reserve_bytes(prune_bytes: u64) -> u64 {
+    const RESERVE: u64 = 32 * 1024 * 1024;
+    RESERVE.min(prune_bytes / 2).max(4096)
+}
+
+/// 最新这一小段不删。没写完的一行最长 16KB，chunk 编号落在这段里面。
+fn protect_bytes(max_bytes: u64) -> u64 {
+    const KEEP: u64 = 1024 * 1024;
+    KEEP.min(max_bytes / 8).max(16 * 1024)
 }
 
 fn insert_line(
@@ -655,6 +1190,18 @@ pub(crate) fn temp_db() -> TempDb {
 }
 
 #[cfg(test)]
+pub(crate) fn temp_db_limited(max_bytes: u64, prune_bytes: u64) -> TempDb {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("uart-daemon-limit-{}-{n}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = std::sync::Arc::new(Db::open_limited(&path, max_bytes, prune_bytes).expect("temp db"));
+    TempDb { path, db }
+}
+
+#[cfg(test)]
 impl Drop for TempDb {
     fn drop(&mut self) {
         let name = self.path.to_string_lossy().to_string();
@@ -763,5 +1310,157 @@ mod tests {
         let timed = tmp.db.chunks_time(session.id, 1_005, 1_006, 10).unwrap();
         assert_eq!(timed.len(), 2);
         assert_eq!(timed[0].ts_wall_ns, 1_005);
+    }
+
+    #[test]
+    fn remembers_last_port_and_pages_older_lines() {
+        let tmp = temp_db();
+        let mut older = cfg();
+        older.baud = 9600;
+        tmp.db.save_last_port(&older, stamp(10)).unwrap();
+        let mut current = cfg();
+        current.baud = 115200;
+        tmp.db.save_last_port(&current, stamp(20)).unwrap();
+        let loaded = tmp.db.load_last_port().unwrap().unwrap();
+        assert_eq!(loaded.baud, 115200);
+        assert_eq!(loaded.device, "/dev/ttyUSB0");
+
+        let first = tmp.db.insert_session(&cfg(), stamp(1)).unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        tmp.db
+            .commit_chunk(first.id, Dir::Rx, stamp(1), b"old\n", None, &mut asm)
+            .unwrap();
+        let second = tmp.db.insert_session(&cfg(), stamp(2)).unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        let committed = tmp
+            .db
+            .commit_chunk(second.id, Dir::Rx, stamp(2), b"new\n", None, &mut asm)
+            .unwrap();
+        let page = tmp
+            .db
+            .history_lines("/dev/ttyUSB0", None, Some(second.id), 10)
+            .unwrap();
+        assert_eq!(page.lines.len(), 1);
+        assert_eq!(page.lines[0].text, "old");
+        let all = tmp.db.history_lines("/dev/ttyUSB0", None, None, 1).unwrap();
+        assert!(all.has_more);
+        assert_eq!(all.lines[0].text, "new");
+        let before = tmp
+            .db
+            .history_lines("/dev/ttyUSB0", Some(committed.lines[0].id), None, 10)
+            .unwrap();
+        assert_eq!(before.lines.len(), 1);
+        assert_eq!(before.lines[0].text, "old");
+        assert!(!before.has_more);
+    }
+
+    #[test]
+    fn existing_database_starts_reclaiming_free_pages() {
+        let path = std::env::temp_dir().join(format!(
+            "uart-daemon-legacy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(super::SCHEMA).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+        }
+        let db = std::sync::Arc::new(Db::open(&path).unwrap());
+        let tmp = TempDb { path, db };
+        let conn = rusqlite::Connection::open(&tmp.path).unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn drops_oldest_records_when_the_database_reaches_the_cap() {
+        let max_bytes = 256 * 1024;
+        let prune_bytes = 64 * 1024;
+        let tmp = temp_db_limited(max_bytes, prune_bytes);
+        let old = tmp.db.insert_session(&cfg(), stamp(1)).unwrap();
+        let mut old_asm = LineAssembler::new(Dir::Rx);
+        tmp.db
+            .commit_chunk(old.id, Dir::Rx, stamp(1), b"OLD-LINE\n", None, &mut old_asm)
+            .unwrap();
+        tmp.db.end_session(old.id, stamp(2)).unwrap();
+
+        let session = tmp.db.insert_session(&cfg(), stamp(10)).unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        let partial = tmp
+            .db
+            .commit_chunk(session.id, Dir::Rx, stamp(10), b"partial", None, &mut asm)
+            .unwrap();
+        tmp.db
+            .commit_chunk(session.id, Dir::Rx, stamp(11), b"-line\n", None, &mut asm)
+            .unwrap();
+        let mut blob = vec![b'x'; 16 * 1024 - 1];
+        blob.push(b'\n');
+        for i in 0..40 {
+            tmp.db
+                .commit_chunk(session.id, Dir::Rx, stamp(100 + i), &blob, None, &mut asm)
+                .unwrap();
+        }
+        let newest = tmp
+            .db
+            .commit_chunk(
+                session.id,
+                Dir::Rx,
+                stamp(10_000),
+                b"NEW-LINE\n",
+                None,
+                &mut asm,
+            )
+            .unwrap();
+
+        assert!(tmp.db.session(old.id).unwrap().is_none());
+        assert!(tmp.db.session(session.id).unwrap().is_some());
+        assert!(tmp
+            .db
+            .chunks_span(session.id, partial.chunk_id, partial.chunk_id)
+            .unwrap()
+            .is_empty());
+        let kept = tmp
+            .db
+            .chunks_span(session.id, newest.chunk_id, newest.chunk_id)
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].data, b"NEW-LINE\n");
+        let lines = tmp.db.all_lines(session.id).unwrap();
+        assert!(lines.iter().all(|line| line.text != "partial-line"));
+        assert!(lines.iter().any(|line| line.text == "NEW-LINE"));
+
+        let size = super::stored_bytes(&tmp.path);
+        assert!(
+            size <= max_bytes + 256 * 1024,
+            "数据库大小 {size} 超过上限 {max_bytes}"
+        );
+
+        let conn = rusqlite::Connection::open(&tmp.path).unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, 2);
+        // max_page_count 只对写入连接生效，这里看主库实际页数。
+        let page_count: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            page_count as u64 * page_size as u64 <= max_bytes,
+            "page_count={page_count} page_size={page_size}"
+        );
     }
 }
