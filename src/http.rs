@@ -36,6 +36,14 @@ pub fn router(app: App) -> Router {
         .route("/api/sessions/:id/log.txt", get(log_txt))
         .route("/api/chunks", get(chunks))
         .route("/api/lines", get(lines))
+        .route("/api/llm", get(llm_help))
+        .route("/api/llm/status", get(llm_status))
+        .route("/api/llm/ports", get(ports))
+        .route("/api/llm/start", axum::routing::post(llm_start))
+        .route("/api/llm/stop", axum::routing::post(llm_stop))
+        .route("/api/llm/send", axum::routing::post(llm_send))
+        .route("/api/llm/lines", get(llm_lines))
+        .route("/api/llm/history", get(llm_history))
         .route("/ws", get(ws))
         .with_state(app)
 }
@@ -606,6 +614,368 @@ fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
     }))
 }
 
+async fn llm_help() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "summary": "控制本机串口。调试口默认 /dev/ttyUSB0，115200 8N1，DTR/RTS 拉低。发送命令默认在末尾补 CR。",
+        "commands": [
+            {"method": "GET", "path": "/api/llm/status", "use": "串口是否打开、当前会话、收发字节"},
+            {"method": "GET", "path": "/api/llm/ports", "use": "现在能看到的串口"},
+            {"method": "POST", "path": "/api/llm/start", "body": {"device": "/dev/ttyUSB0", "baud": 115200}, "use": "打开串口并开始记录。不填 device 时用 /dev/ttyUSB0"},
+            {"method": "POST", "path": "/api/llm/stop", "use": "关闭串口，停止记录"},
+            {"method": "POST", "path": "/api/llm/send", "body": {"command": "ll", "wait_ms": 800, "n": 40}, "use": "发送一条命令。默认补 CR，等一小段时间后把新出现的行一起返回"},
+            {"method": "GET", "path": "/api/llm/lines?n=50", "use": "这块串口最新的 n 行文本"},
+            {"method": "GET", "path": "/api/llm/history?n=50&before_id=123", "use": "按写入顺序往前翻。before_id 用上一页最小的 id，省略则从最新开始"}
+        ]
+    }))
+}
+
+async fn llm_status(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    let value = blocking(move || llm_status_value(&app2)).await?;
+    Ok(Json(value))
+}
+
+async fn llm_start(
+    State(app): State<App>,
+    Json(body): Json<LlmStart>,
+) -> Result<Json<Value>, ApiError> {
+    let device = body
+        .device
+        .clone()
+        .filter(|device| !device.trim().is_empty())
+        .unwrap_or_else(|| "/dev/ttyUSB0".into());
+    let baud = body.baud;
+    let app2 = app.clone();
+    let device_for_check = device.clone();
+    let already = blocking(move || {
+        let status = app2
+            .status()
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let same = status.active
+            && status.session.as_ref().is_some_and(|row| {
+                same_port(&row.device, &device_for_check) && row.baud == baud as i64
+            });
+        Ok(same)
+    })
+    .await?;
+    if already {
+        return llm_status(State(app)).await;
+    }
+    let cfg = OpenBody {
+        device,
+        baud: body.baud,
+        data_bits: body.data_bits,
+        parity: body.parity,
+        stop_bits: body.stop_bits,
+        flow: body.flow,
+        dtr: body.dtr,
+        rts: body.rts,
+        exclusive: body.exclusive,
+    }
+    .into_config()?;
+    let app2 = app.clone();
+    blocking(move || app2.open(cfg).map(|_| ()).map_err(ApiError::bad)).await?;
+    llm_status(State(app)).await
+}
+
+async fn llm_stop(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let app2 = app.clone();
+    blocking(move || app2.close().map_err(ApiError::bad)).await?;
+    llm_status(State(app)).await
+}
+
+async fn llm_send(
+    State(app): State<App>,
+    Json(body): Json<LlmSend>,
+) -> Result<Json<Value>, ApiError> {
+    let data = llm_command_bytes(&body)?;
+    let wait_ms = body.wait_ms.unwrap_or(800).min(5_000);
+    let n = body.n.unwrap_or(40).clamp(1, 200);
+    let app2 = app.clone();
+    let before = blocking(move || llm_newest_line_id(&app2)).await?;
+    let written = app.write(&data, "llm").map_err(|message| {
+        if message.contains("未打开") {
+            ApiError::conflict(message)
+        } else {
+            ApiError::bad(message)
+        }
+    })?;
+    if wait_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    }
+    let app2 = app.clone();
+    let value = blocking(move || llm_lines_after(&app2, before, n, written)).await?;
+    Ok(Json(value))
+}
+
+async fn llm_lines(
+    State(app): State<App>,
+    Query(query): Query<LlmReadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let n = llm_line_count(query.n, query.limit);
+    let app2 = app.clone();
+    let device = query.device.clone();
+    let session_id = query.session_id;
+    let value = blocking(move || {
+        let target = llm_target(&app2, device, session_id)?;
+        let Some(session) = target.session.as_ref() else {
+            return Ok(llm_line_page(&target, Vec::new(), false));
+        };
+        let mut rows = app2
+            .db()
+            .lines_tail(session.id, n + 1)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let has_more = rows.len() > n;
+        if has_more {
+            rows.remove(0);
+        }
+        Ok(llm_line_page(&target, rows, has_more))
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+async fn llm_history(
+    State(app): State<App>,
+    Query(query): Query<LlmReadQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let n = llm_line_count(query.n, query.limit);
+    let app2 = app.clone();
+    let device = query.device.clone();
+    let session_id = query.session_id;
+    let before_id = query.before_id;
+    let value = blocking(move || {
+        let target = llm_target(&app2, device, session_id)?;
+        if target.device.is_empty() {
+            return Ok(llm_line_page(&target, Vec::new(), false));
+        }
+        let page = app2
+            .db()
+            .history_lines(&target.device, before_id, None, n)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok(llm_line_page(&target, page.lines, page.has_more))
+    })
+    .await?;
+    Ok(Json(value))
+}
+
+fn llm_line_count(n: Option<usize>, limit: Option<usize>) -> usize {
+    n.or(limit).unwrap_or(50).clamp(1, 500)
+}
+
+fn llm_status_value(app: &App) -> Result<Value, ApiError> {
+    let target = llm_target(app, None, None)?;
+    let status = app
+        .status()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "active": status.active,
+        "error": status.error,
+        "device": target.session.as_ref().map(|row| row.device.clone()).unwrap_or(target.device),
+        "session_id": target.session.as_ref().map(|row| row.id),
+        "baud": target.session.as_ref().map(|row| row.baud),
+        "frame": target.session.as_ref().map(|row| row.frame()),
+        "rx_bytes": status.rx_bytes,
+        "tx_bytes": status.tx_bytes,
+        "last_rx_wall_ns": status.last_rx_wall_ns.map(|value| value.to_string()),
+    }))
+}
+
+fn llm_newest_line_id(app: &App) -> Result<i64, ApiError> {
+    let status = app
+        .status()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some(session) = status.session else {
+        return Ok(0);
+    };
+    let rows = app
+        .db()
+        .lines_tail(session.id, 1)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(rows.last().map(|line| line.id).unwrap_or(0))
+}
+
+fn llm_lines_after(app: &App, before: i64, n: usize, written: usize) -> Result<Value, ApiError> {
+    let target = llm_target(app, None, None)?;
+    let rows = if let Some(session) = target.session.as_ref() {
+        let mut rows = app
+            .db()
+            .lines_tail(session.id, n.max(200))
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        rows.retain(|line| line.id > before);
+        if rows.len() > n {
+            rows.drain(0..rows.len() - n);
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+    let mut value = llm_line_page(&target, rows, false);
+    value["bytes"] = json!(written);
+    Ok(value)
+}
+
+struct LlmFocus {
+    device: String,
+    session: Option<SessionRow>,
+    active: bool,
+}
+
+fn llm_target(
+    app: &App,
+    device: Option<String>,
+    session_id: Option<i64>,
+) -> Result<LlmFocus, ApiError> {
+    let status = app
+        .status()
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let db = app.db();
+    if let Some(id) = session_id {
+        let session = db
+            .session(id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::bad(format!("会话 {id} 不存在")))?;
+        let active = status
+            .session
+            .as_ref()
+            .is_some_and(|row| row.id == session.id);
+        let device = session.device.clone();
+        return Ok(LlmFocus {
+            device,
+            session: Some(session),
+            active,
+        });
+    }
+    if let Some(device) = device.filter(|value| !value.trim().is_empty()) {
+        let active = status
+            .session
+            .as_ref()
+            .is_some_and(|row| same_port(&row.device, &device));
+        let session = if active {
+            status.session.clone()
+        } else {
+            db.latest_session_for_device(&device)
+                .map_err(|err| ApiError::internal(err.to_string()))?
+        };
+        return Ok(LlmFocus {
+            device,
+            session,
+            active,
+        });
+    }
+    if let Some(session) = status.session.clone() {
+        let device = session.device.clone();
+        return Ok(LlmFocus {
+            device,
+            session: Some(session),
+            active: status.active,
+        });
+    }
+    if let Some(saved) = db
+        .load_last_port()
+        .map_err(|err| ApiError::internal(err.to_string()))?
+    {
+        let session = db
+            .latest_session_for_device(&saved.device)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        return Ok(LlmFocus {
+            device: saved.device,
+            session,
+            active: false,
+        });
+    }
+    if let Some(id) = status.latest_id {
+        if let Some(session) = db
+            .session(id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+        {
+            let device = session.device.clone();
+            return Ok(LlmFocus {
+                device,
+                session: Some(session),
+                active: false,
+            });
+        }
+    }
+    Ok(LlmFocus {
+        device: "/dev/ttyUSB0".into(),
+        session: None,
+        active: false,
+    })
+}
+
+fn same_port(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let left = crate::ports::short_name(left);
+    let right = crate::ports::short_name(right);
+    !left.is_empty() && left == right
+}
+
+fn llm_line_page(target: &LlmFocus, rows: Vec<LineRow>, has_more: bool) -> Value {
+    let text = rows
+        .iter()
+        .map(|line| format!("{} {}", line.dir.as_str(), line.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    json!({
+        "ok": true,
+        "active": target.active,
+        "device": target.device,
+        "session_id": target.session.as_ref().map(|row| row.id),
+        "has_more": has_more,
+        "next_before": rows.first().map(|line| line.id),
+        "lines": rows.iter().map(llm_line).collect::<Vec<_>>(),
+        "text": text,
+    })
+}
+
+fn llm_line(row: &LineRow) -> Value {
+    json!({
+        "id": row.id,
+        "session_id": row.session_id,
+        "dir": row.dir.as_str(),
+        "time": format_local_ns(row.end_wall_ns),
+        "text": row.text,
+    })
+}
+
+fn llm_command_bytes(body: &LlmSend) -> Result<Vec<u8>, ApiError> {
+    if let Some(b64) = &body.b64 {
+        if body.command.is_some() || body.text.is_some() {
+            return Err(ApiError::bad("b64 不能和 command、text 一起用"));
+        }
+        return decode_b64(b64).map_err(ApiError::bad);
+    }
+    let text = body
+        .command
+        .as_deref()
+        .or(body.text.as_deref())
+        .map(|text| text.trim_end_matches('\0'))
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| ApiError::bad("需要 command、text 或 b64"))?;
+    let mut data = text.as_bytes().to_vec();
+    if data.ends_with(b"\n") || data.ends_with(b"\r") {
+        return Ok(data);
+    }
+    match body.eol.as_str() {
+        "none" => {}
+        "lf" => data.push(b'\n'),
+        "crlf" => data.extend_from_slice(b"\r\n"),
+        _ => data.push(b'\r'),
+    }
+    if data.is_empty() {
+        return Err(ApiError::bad("没有要发送的内容"));
+    }
+    if data.len() > crate::capture::MAX_WRITE {
+        return Err(ApiError::bad("单次发送超过 1MB"));
+    }
+    Ok(data)
+}
+
 fn render_log(app: &App, id: i64) -> Result<String, ApiError> {
     let db = app.db();
     let Some(session) = db
@@ -828,6 +1198,51 @@ fn decode_b64(value: &str) -> Result<Vec<u8>, String> {
 }
 
 #[derive(Deserialize)]
+struct LlmStart {
+    device: Option<String>,
+    #[serde(default = "default_baud")]
+    baud: u32,
+    #[serde(default = "default_bits")]
+    data_bits: u8,
+    #[serde(default = "default_parity")]
+    parity: String,
+    #[serde(default = "default_stop")]
+    stop_bits: String,
+    #[serde(default = "default_flow")]
+    flow: String,
+    #[serde(default)]
+    dtr: bool,
+    #[serde(default)]
+    rts: bool,
+    #[serde(default = "default_true")]
+    exclusive: bool,
+}
+
+#[derive(Deserialize)]
+struct LlmSend {
+    command: Option<String>,
+    text: Option<String>,
+    b64: Option<String>,
+    #[serde(default = "default_cr")]
+    eol: String,
+    wait_ms: Option<u64>,
+    n: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct LlmReadQuery {
+    n: Option<usize>,
+    limit: Option<usize>,
+    device: Option<String>,
+    session_id: Option<i64>,
+    before_id: Option<i64>,
+}
+
+fn default_cr() -> String {
+    "cr".into()
+}
+
+#[derive(Deserialize)]
 struct OpenBody {
     device: String,
     #[serde(default = "default_baud")]
@@ -991,6 +1406,8 @@ mod tests {
     use axum::body::to_bytes;
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};
+    use serialport::SerialPort;
+    use std::io::Read;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -1077,5 +1494,162 @@ mod tests {
 
         let _ = stop_tx.send(());
         server.await.unwrap();
+    }
+
+    async fn llm_body(app: App, request: Request<Body>) -> (StatusCode, Value) {
+        let response = router(app).oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("无法解析 {status} {}", String::from_utf8_lossy(&bytes)));
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn llm_reads_history_and_drives_a_pty() {
+        let tmp = temp_db();
+        let session = tmp
+            .db
+            .insert_session(
+                &PortConfig {
+                    device: "/dev/ttyUSB0".into(),
+                    baud: 115200,
+                    data_bits: 8,
+                    parity: "none".into(),
+                    stop_bits: "1".into(),
+                    flow: "none".into(),
+                    dtr: false,
+                    rts: false,
+                    exclusive: true,
+                },
+                Stamp {
+                    wall_ns: 1_700_000_000_000_000_000,
+                    mono_ns: 10,
+                },
+            )
+            .unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        for (i, text) in ["one\n", "two\n", "three\n"].into_iter().enumerate() {
+            tmp.db
+                .commit_chunk(
+                    session.id,
+                    Dir::Rx,
+                    Stamp {
+                        wall_ns: 1_700_000_000_000_000_000 + i as i64,
+                        mono_ns: 20 + i as i64,
+                    },
+                    text.as_bytes(),
+                    None,
+                    &mut asm,
+                )
+                .unwrap();
+        }
+        let app = App::new(Arc::clone(&tmp.db));
+        let (status, help) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri("/api/llm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = help["commands"].to_string();
+        assert!(listed.contains("/api/llm/send"));
+        assert!(listed.contains("/api/llm/history"));
+
+        let (status, latest) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri("/api/llm/lines?n=2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(latest["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(latest["lines"][0]["text"], "two");
+        assert_eq!(latest["lines"][1]["text"], "three");
+        assert_eq!(latest["has_more"], true);
+        let before = latest["next_before"].as_i64().unwrap();
+
+        let (status, older) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri(format!("/api/llm/history?n=10&before_id={before}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(older["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(older["lines"][0]["text"], "one");
+        assert_eq!(older["has_more"], false);
+
+        let (mut master, slave) = serialport::TTYPort::pair().expect("pty");
+        let path = slave.name().expect("slave path");
+        drop(slave);
+        let (status, started) = llm_body(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/llm/start")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"device":"{path}","exclusive":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["active"], true);
+
+        let (status, sent) = llm_body(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/llm/send")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command":"hi","wait_ms":400}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(sent["bytes"], 3);
+        assert!(
+            sent["text"].as_str().unwrap_or("").contains("tx hi"),
+            "{sent}"
+        );
+        let mut echoed = [0u8; 8];
+        master
+            .set_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        let got = master.read(&mut echoed).unwrap_or(0);
+        assert_eq!(&echoed[..got], b"hi\r");
+
+        let (status, stopped) = llm_body(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/llm/stop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+        assert_eq!(stopped["active"], false);
+
+        let response = router(app)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/llm/send")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"ll"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 }
