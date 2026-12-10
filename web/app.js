@@ -13,8 +13,7 @@ const flowSel = document.getElementById("flow");
 const dtrBox = document.getElementById("dtr");
 const rtsBox = document.getElementById("rts");
 const sessionSel = document.getElementById("session");
-const openBtn = document.getElementById("open");
-const closeBtn = document.getElementById("close");
+const portBtn = document.getElementById("port");
 const refreshBtn = document.getElementById("refresh");
 const showTxBox = document.getElementById("show-tx");
 const clearBtn = document.getElementById("clear");
@@ -118,8 +117,10 @@ document.querySelectorAll(".modes button").forEach((button) => {
 });
 
 refreshBtn.addEventListener("click", refreshPorts);
-openBtn.addEventListener("click", openPort);
-closeBtn.addEventListener("click", closePort);
+portBtn.addEventListener("click", () => {
+  if (state.active) closePort();
+  else openPort();
+});
 showTxBox.addEventListener("change", () => {
   state.showTx = showTxBox.checked;
   savePrefs();
@@ -452,7 +453,7 @@ function renderStatus() {
   const sendOk = liveHere && state.connected;
   lineInput.disabled = !sendOk;
   sendBtn.disabled = !sendOk;
-  closeBtn.disabled = !state.active;
+  syncPortButton();
 }
 
 function canSend() {
@@ -646,10 +647,23 @@ function setError(message) {
   renderStatus();
 }
 
-function setBusy(busy) {
-  openBtn.disabled = busy;
-  closeBtn.disabled = busy || !state.active;
+let portBusy = false;
+
+function syncPortButton() {
+  const running = !!state.active;
+  portBtn.textContent = running ? "关闭" : "打开";
+  portBtn.classList.toggle("primary", !running);
+  portBtn.classList.toggle("stop", running);
+  portBtn.disabled = portBusy || !state.connected;
+  portBtn.title = running ? "关闭串口，停止记录" : "按当前参数打开串口";
 }
+
+function setBusy(busy) {
+  portBusy = busy;
+  syncPortButton();
+}
+
+syncPortButton();
 
 function fitSoon() {
   requestAnimationFrame(() => {

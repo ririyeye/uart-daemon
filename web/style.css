@@ -74,6 +74,11 @@ button.primary {
   border-color: #2f8f68;
   color: var(--accent);
 }
+button.stop {
+  background: #3a1e22;
+  border-color: #8d4a50;
+  color: var(--danger);
+}
 button.on {
   background: #243044;
   border-color: #5d8eb8;
