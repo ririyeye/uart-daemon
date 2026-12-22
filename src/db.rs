@@ -197,6 +197,7 @@ pub struct ChunkWindow {
     pub chunks: Vec<ChunkRow>,
     pub base_offset: u64,
     pub truncated: bool,
+    pub has_newer: bool,
 }
 
 pub struct Db {
@@ -457,6 +458,7 @@ impl Db {
                 chunks: Vec::new(),
                 base_offset: 0,
                 truncated: false,
+                has_newer: false,
             });
         };
         let base_offset: i64 = conn.query_row(
@@ -473,11 +475,64 @@ impl Db {
         let chunks = stmt
             .query_map(params![session_id, first_id, upper], map_chunk)?
             .collect::<Result<Vec<_>, _>>()?;
+        let has_newer = if before_id.is_some() {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE session_id = ?1 AND id >= ?2)",
+                params![session_id, before_id.unwrap()],
+                |row| row.get::<_, i64>(0),
+            )? != 0
+        } else {
+            false
+        };
         Ok(ChunkWindow {
             chunks,
             base_offset: base_offset.max(0) as u64,
             truncated,
+            has_newer,
         })
+    }
+
+    /// 从最老或 `after_id` 之后取一段原始字节。`after_id` 为空表示从会话开头取。
+    pub fn chunks_after(
+        &self,
+        session_id: i64,
+        after_id: Option<i64>,
+        max_bytes: usize,
+    ) -> anyhow::Result<ChunkWindow> {
+        let max_bytes = max_bytes.max(1) as i64;
+        let lower = after_id.unwrap_or(0);
+        let reader = self.reader();
+        let conn = reader.unchecked_transaction()?;
+        let (first_id, last_id, has_newer) = {
+            let mut stmt = conn.prepare(
+                "SELECT id, LENGTH(data) FROM chunks WHERE session_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query(params![session_id, lower])?;
+            let mut first_id = None;
+            let mut last_id = None;
+            let mut total = 0i64;
+            let mut taken = 0usize;
+            let mut has_newer = false;
+            loop {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                let id: i64 = row.get(0)?;
+                let len: i64 = row.get(1)?;
+                if taken > 0 && total >= max_bytes {
+                    has_newer = true;
+                    break;
+                }
+                if first_id.is_none() {
+                    first_id = Some(id);
+                }
+                last_id = Some(id);
+                total += len;
+                taken += 1;
+            }
+            (first_id, last_id, has_newer)
+        };
+        finish_chunk_window(&conn, session_id, first_id, last_id, has_newer)
     }
 
     // 测试和按偏移还原原文会用到。
@@ -548,6 +603,88 @@ impl Db {
             lines: rows,
             has_more,
         })
+    }
+
+    pub fn session_lines_after(
+        &self,
+        session_id: i64,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<SeekPage> {
+        let limit = limit.clamp(1, 5000);
+        let conn = self.reader();
+        let sql = format!(
+            "SELECT {LINE_COLS} FROM lines WHERE session_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
+        );
+        let mut rows = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(
+                    params![session_id, after_id.unwrap_or(0), limit as i64 + 1],
+                    map_line,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let has_newer = rows.len() > limit;
+        rows.truncate(limit);
+        let has_older = match rows.first() {
+            Some(first) => {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM lines WHERE session_id = ?1 AND id < ?2)",
+                    params![session_id, first.id],
+                    |row| row.get::<_, i64>(0),
+                )? != 0
+            }
+            None => after_id.unwrap_or(0) > 0,
+        };
+        Ok(SeekPage {
+            lines: rows,
+            has_older,
+            has_newer,
+        })
+    }
+
+    pub fn count_session_lines(&self, session_id: i64) -> anyhow::Result<i64> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT COUNT(*) FROM lines WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn count_session_lines_before(
+        &self,
+        session_id: i64,
+        before_id: i64,
+    ) -> anyhow::Result<i64> {
+        let conn = self.reader();
+        conn.query_row(
+            "SELECT COUNT(*) FROM lines WHERE session_id = ?1 AND id < ?2",
+            params![session_id, before_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn session_lines_skip(
+        &self,
+        session_id: i64,
+        skip: usize,
+        limit: usize,
+    ) -> anyhow::Result<SeekPage> {
+        let after = skip_session_line_id(self, session_id, skip)?;
+        match after {
+            SkipAnchor::Empty => Ok(SeekPage {
+                lines: Vec::new(),
+                has_older: skip > 0,
+                has_newer: false,
+            }),
+            SkipAnchor::Start => self.session_lines_after(session_id, None, limit),
+            SkipAnchor::After(id) => self.session_lines_after(session_id, Some(id), limit),
+        }
     }
 
     pub fn lines_overlapping(
@@ -829,6 +966,12 @@ pub struct HistoryPage {
     pub has_more: bool,
 }
 
+pub struct SeekPage {
+    pub lines: Vec<LineRow>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
 impl Db {
     pub fn save_last_port(&self, cfg: &PortConfig, ts: Stamp) -> anyhow::Result<()> {
         let mut conn = self.writer();
@@ -980,6 +1123,342 @@ impl Db {
             has_more,
         })
     }
+
+    pub fn history_lines_after(
+        &self,
+        device: &str,
+        after_id: Option<i64>,
+        exclude_session: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<SeekPage> {
+        self.device_line_seek(device, after_id, exclude_session, limit)
+    }
+
+    pub fn count_history_lines(
+        &self,
+        device: &str,
+        exclude_session: Option<i64>,
+    ) -> anyhow::Result<i64> {
+        let (predicate, keys) = device_filter(device);
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let exclude_slot = keys.len() + 1;
+        let sql = format!(
+            "SELECT COUNT(*) FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})"
+        );
+        let conn = self.reader();
+        let mut values: Vec<rusqlite::types::Value> =
+            keys.into_iter().map(rusqlite::types::Value::Text).collect();
+        values.push((exclude_session.unwrap_or(0)).into());
+        conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
+            .map_err(Into::into)
+    }
+
+    pub fn count_history_lines_before(
+        &self,
+        device: &str,
+        exclude_session: Option<i64>,
+        before_id: i64,
+    ) -> anyhow::Result<i64> {
+        let (predicate, keys) = device_filter(device);
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let exclude_slot = keys.len() + 1;
+        let before_slot = exclude_slot + 1;
+        let sql = format!(
+            "SELECT COUNT(*) FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+               AND id < ?{before_slot}"
+        );
+        let conn = self.reader();
+        let mut values: Vec<rusqlite::types::Value> =
+            keys.into_iter().map(rusqlite::types::Value::Text).collect();
+        values.push((exclude_session.unwrap_or(0)).into());
+        values.push(before_id.into());
+        conn.query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
+            .map_err(Into::into)
+    }
+
+    pub fn history_lines_skip(
+        &self,
+        device: &str,
+        exclude_session: Option<i64>,
+        skip: usize,
+        limit: usize,
+    ) -> anyhow::Result<SeekPage> {
+        let after = skip_history_line_id(self, device, exclude_session, skip)?;
+        match after {
+            SkipAnchor::Empty => Ok(SeekPage {
+                lines: Vec::new(),
+                has_older: skip > 0,
+                has_newer: false,
+            }),
+            SkipAnchor::Start => self.history_lines_after(device, None, exclude_session, limit),
+            SkipAnchor::After(id) => {
+                self.history_lines_after(device, Some(id), exclude_session, limit)
+            }
+        }
+    }
+
+    fn device_line_seek(
+        &self,
+        device: &str,
+        after_id: Option<i64>,
+        exclude_session: Option<i64>,
+        limit: usize,
+    ) -> anyhow::Result<SeekPage> {
+        let limit = limit.clamp(1, 5000);
+        let (predicate, keys) = device_filter(device);
+        if keys.is_empty() {
+            return Ok(SeekPage {
+                lines: Vec::new(),
+                has_older: false,
+                has_newer: false,
+            });
+        }
+        let exclude_slot = keys.len() + 1;
+        let after_slot = exclude_slot + 1;
+        let limit_slot = after_slot + 1;
+        let sql = format!(
+            "SELECT {LINE_COLS} FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+               AND id > ?{after_slot}
+             ORDER BY id ASC
+             LIMIT ?{limit_slot}"
+        );
+        let conn = self.reader();
+        let mut values: Vec<rusqlite::types::Value> =
+            keys.into_iter().map(rusqlite::types::Value::Text).collect();
+        values.push((exclude_session.unwrap_or(0)).into());
+        values.push(after_id.unwrap_or(0).into());
+        values.push(((limit + 1) as i64).into());
+        let mut rows = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values), map_line)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let has_newer = rows.len() > limit;
+        rows.truncate(limit);
+        let has_older = if let Some(first) = rows.first() {
+            history_exists_before(&conn, device, exclude_session, first.id)?
+        } else if after_id.unwrap_or(0) > 0 {
+            history_exists_any(&conn, device, exclude_session)?
+        } else {
+            false
+        };
+        Ok(SeekPage {
+            lines: rows,
+            has_older,
+            has_newer,
+        })
+    }
+}
+
+enum SkipAnchor {
+    Start,
+    After(i64),
+    Empty,
+}
+
+fn finish_chunk_window(
+    conn: &Connection,
+    session_id: i64,
+    first_id: Option<i64>,
+    last_id: Option<i64>,
+    has_newer: bool,
+) -> anyhow::Result<ChunkWindow> {
+    let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
+        return Ok(ChunkWindow {
+            chunks: Vec::new(),
+            base_offset: 0,
+            truncated: false,
+            has_newer: false,
+        });
+    };
+    let base_offset: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(LENGTH(data)), 0)
+         FROM chunks WHERE session_id = ?1 AND id < ?2",
+        params![session_id, first_id],
+        |row| row.get(0),
+    )?;
+    let truncated = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chunks WHERE session_id = ?1 AND id < ?2)",
+        params![session_id, first_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0;
+    let sql = format!(
+        "SELECT {CHUNK_COLS} FROM chunks
+         WHERE session_id = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let chunks = stmt
+        .query_map(params![session_id, first_id, last_id], map_chunk)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ChunkWindow {
+        chunks,
+        base_offset: base_offset.max(0) as u64,
+        truncated,
+        has_newer,
+    })
+}
+
+fn skip_session_line_id(db: &Db, session_id: i64, skip: usize) -> anyhow::Result<SkipAnchor> {
+    if skip == 0 {
+        return Ok(SkipAnchor::Start);
+    }
+    let conn = db.reader();
+    let mut last = 0i64;
+    let mut left = skip;
+    while left > 0 {
+        let batch = left.min(5000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM lines WHERE session_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![session_id, last, batch], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(SkipAnchor::Empty);
+        }
+        last = *ids.last().unwrap();
+        left -= ids.len();
+        if ids.len() < batch as usize {
+            return Ok(if left == 0 {
+                SkipAnchor::After(last)
+            } else {
+                SkipAnchor::Empty
+            });
+        }
+    }
+    Ok(SkipAnchor::After(last))
+}
+
+fn skip_history_line_id(
+    db: &Db,
+    device: &str,
+    exclude_session: Option<i64>,
+    skip: usize,
+) -> anyhow::Result<SkipAnchor> {
+    if skip == 0 {
+        return Ok(SkipAnchor::Start);
+    }
+    let (predicate, keys) = device_filter(device);
+    if keys.is_empty() {
+        return Ok(SkipAnchor::Empty);
+    }
+    let exclude_slot = keys.len() + 1;
+    let after_slot = exclude_slot + 1;
+    let limit_slot = after_slot + 1;
+    let sql = format!(
+        "SELECT id FROM lines
+         WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+           AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+           AND id > ?{after_slot}
+         ORDER BY id ASC
+         LIMIT ?{limit_slot}"
+    );
+    let conn = db.reader();
+    let mut last = 0i64;
+    let mut left = skip;
+    while left > 0 {
+        let batch = left.min(5000);
+        let mut values: Vec<rusqlite::types::Value> = keys
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        values.push((exclude_session.unwrap_or(0)).into());
+        values.push(last.into());
+        values.push((batch as i64).into());
+        let ids = {
+            let mut stmt = conn.prepare(&sql)?;
+            let ids = stmt
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, i64>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids
+        };
+        if ids.is_empty() {
+            return Ok(SkipAnchor::Empty);
+        }
+        last = *ids.last().unwrap();
+        left -= ids.len();
+        if ids.len() < batch {
+            return Ok(if left == 0 {
+                SkipAnchor::After(last)
+            } else {
+                SkipAnchor::Empty
+            });
+        }
+    }
+    Ok(SkipAnchor::After(last))
+}
+
+fn history_exists_before(
+    conn: &Connection,
+    device: &str,
+    exclude_session: Option<i64>,
+    before_id: i64,
+) -> anyhow::Result<bool> {
+    let (predicate, keys) = device_filter(device);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let exclude_slot = keys.len() + 1;
+    let before_slot = exclude_slot + 1;
+    let sql = format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+               AND id < ?{before_slot}
+         )"
+    );
+    let mut values: Vec<rusqlite::types::Value> =
+        keys.into_iter().map(rusqlite::types::Value::Text).collect();
+    values.push((exclude_session.unwrap_or(0)).into());
+    values.push(before_id.into());
+    Ok(
+        conn.query_row(&sql, rusqlite::params_from_iter(values), |row| {
+            row.get::<_, i64>(0)
+        })? != 0,
+    )
+}
+
+fn history_exists_any(
+    conn: &Connection,
+    device: &str,
+    exclude_session: Option<i64>,
+) -> anyhow::Result<bool> {
+    let (predicate, keys) = device_filter(device);
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let exclude_slot = keys.len() + 1;
+    let sql = format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM lines
+             WHERE session_id IN (SELECT id FROM sessions WHERE {predicate})
+               AND (?{exclude_slot} = 0 OR session_id != ?{exclude_slot})
+         )"
+    );
+    let mut values: Vec<rusqlite::types::Value> =
+        keys.into_iter().map(rusqlite::types::Value::Text).collect();
+    values.push((exclude_session.unwrap_or(0)).into());
+    Ok(
+        conn.query_row(&sql, rusqlite::params_from_iter(values), |row| {
+            row.get::<_, i64>(0)
+        })? != 0,
+    )
 }
 
 /// 只对完整的 Windows COM 名使用 NOCASE。Unix 路径（包括 Windows 打开的旧库）
@@ -1539,6 +2018,55 @@ mod tests {
             .unwrap()
             .lines
             .is_empty());
+
+        let oldest = tmp
+            .db
+            .history_lines_after(&cfg().device, None, None, 200)
+            .unwrap();
+        assert_eq!(
+            oldest.lines.iter().map(|l| l.id).collect::<Vec<_>>(),
+            ids[0..200]
+        );
+        assert!(!oldest.has_older);
+        assert!(oldest.has_newer);
+        let skipped = tmp
+            .db
+            .history_lines_skip(&cfg().device, None, 200, 200)
+            .unwrap();
+        assert_eq!(
+            skipped.lines.iter().map(|l| l.id).collect::<Vec<_>>(),
+            ids[200..400]
+        );
+        assert!(skipped.has_older);
+        assert!(skipped.has_newer);
+        let after = tmp.db.session_lines_after(a, Some(ids[199]), 50).unwrap();
+        assert_eq!(
+            after.lines.iter().map(|l| l.id).collect::<Vec<_>>(),
+            ids[200..250]
+        );
+        assert_eq!(
+            tmp.db.count_history_lines(&cfg().device, None).unwrap(),
+            404
+        );
+        assert_eq!(
+            tmp.db
+                .count_history_lines_before(&cfg().device, None, ids[200])
+                .unwrap(),
+            200
+        );
+        let head = tmp.db.chunks_after(a, None, 200 * line.len()).unwrap();
+        assert_eq!(
+            head.chunks.iter().map(|c| c.id).collect::<Vec<_>>(),
+            chunks[0..200]
+        );
+        assert!(!head.truncated);
+        assert!(head.has_newer);
+        let next = tmp
+            .db
+            .chunks_after(a, Some(head.chunks.last().unwrap().id), 200 * line.len())
+            .unwrap();
+        assert_eq!(next.chunks[0].id, chunks[200]);
+        assert!(next.truncated);
     }
 
     #[test]

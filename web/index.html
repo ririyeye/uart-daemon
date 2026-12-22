@@ -108,6 +108,31 @@
       <button id="clear" type="button" title="只清终端画面，不删数据库">清屏</button>
       <button id="download" type="button">下载日志</button>
     </section>
+
+    <section class="pager" id="pager">
+      <button id="page-first" type="button" title="跳到最早一页">最早</button>
+      <button id="page-back" type="button" title="往更早跳 10 页">往前 10 页</button>
+      <button id="page-prev" type="button">上一页</button>
+      <span id="page-info">正在载入…</span>
+      <button id="page-next" type="button">下一页</button>
+      <button id="page-fwd" type="button" title="往更新跳 10 页">往后 10 页</button>
+      <button id="page-last" type="button" title="回到最新并继续跟随">最新</button>
+      <label class="pager-field" id="page-size-field">
+        <span>每页</span>
+        <select id="page-size">
+          <option value="200">200 行</option>
+          <option value="500">500 行</option>
+          <option value="1000">1000 行</option>
+          <option value="2000">2000 行</option>
+          <option value="5000">5000 行</option>
+        </select>
+      </label>
+      <label class="pager-field" id="page-jump-field">
+        <span>页码</span>
+        <input id="page-jump" inputmode="numeric" autocomplete="off" placeholder="1">
+      </label>
+      <button id="page-go" type="button">跳转</button>
+    </section>
   </div>
 
   <div id="stage">

@@ -596,17 +596,24 @@ fn load_chunks(app: &App, query: &ChunkQuery) -> Result<Value, ApiError> {
             "chunks": rows.iter().map(chunk_json).collect::<Vec<_>>(),
         }));
     }
-    let window = db
-        .chunks_before(
-            query.session_id,
-            query.before_id,
-            crate::db::clamp_tail_bytes(query.max_bytes),
-        )
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if query.before_id.is_some() && query.after_id.is_some() {
+        return Err(ApiError::bad("before_id 和 after_id 只能填一个"));
+    }
+    let max_bytes = crate::db::clamp_tail_bytes(query.max_bytes);
+    let window = if query.from.as_deref() == Some("oldest") || query.after_id.is_some() {
+        if query.from.as_deref() == Some("oldest") && query.after_id.is_some() {
+            return Err(ApiError::bad("from=oldest 和 after_id 只能填一个"));
+        }
+        db.chunks_after(query.session_id, query.after_id, max_bytes)
+    } else {
+        db.chunks_before(query.session_id, query.before_id, max_bytes)
+    }
+    .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(json!({
         "ok": true,
         "session_id": query.session_id,
         "truncated": window.truncated,
+        "has_newer": window.has_newer,
         "base_offset": window.base_offset,
         "chunks": window.chunks.iter().map(chunk_json).collect::<Vec<_>>(),
     }))
@@ -618,20 +625,114 @@ fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
         .limit
         .unwrap_or(crate::db::HISTORY_LINES)
         .clamp(1, 5000);
+    if query.before_id.is_some() && query.after_id.is_some() {
+        return Err(ApiError::bad("before_id 和 after_id 只能填一个"));
+    }
+    if query.skip.is_some() && (query.before_id.is_some() || query.after_id.is_some()) {
+        return Err(ApiError::bad("skip 不能和 before_id 或 after_id 一起用"));
+    }
+    let seek =
+        query.skip.is_some() || query.after_id.is_some() || query.from.as_deref() == Some("oldest");
     if let Some(device) = &query.device {
+        if seek {
+            let page = if let Some(skip) = query.skip {
+                db.history_lines_skip(device, query.exclude_session, skip, limit)
+            } else if query.from.as_deref() == Some("oldest") {
+                db.history_lines_after(device, None, query.exclude_session, limit)
+            } else {
+                db.history_lines_after(device, query.after_id, query.exclude_session, limit)
+            }
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+            let total = if query.total.unwrap_or(false) {
+                Some(
+                    db.count_history_lines(device, query.exclude_session)
+                        .map_err(|err| ApiError::internal(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let older = page
+                .lines
+                .first()
+                .map(|line| {
+                    db.count_history_lines_before(device, query.exclude_session, line.id)
+                        .map_err(|err| ApiError::internal(err.to_string()))
+                })
+                .transpose()?;
+            return Ok(line_page_json(
+                json!({ "device": device }),
+                &page.lines,
+                page.has_older,
+                page.has_newer,
+                total,
+                older,
+            ));
+        }
         let page = db
             .history_lines(device, query.before_id, query.exclude_session, limit)
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        return Ok(json!({
-            "ok": true,
-            "device": device,
-            "has_more": page.has_more,
-            "lines": page.lines.iter().map(line_json).collect::<Vec<_>>(),
-        }));
+        let total = if query.total.unwrap_or(false) {
+            Some(
+                db.count_history_lines(device, query.exclude_session)
+                    .map_err(|err| ApiError::internal(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let older = page
+            .lines
+            .first()
+            .map(|line| {
+                db.count_history_lines_before(device, query.exclude_session, line.id)
+                    .map_err(|err| ApiError::internal(err.to_string()))
+            })
+            .transpose()?;
+        return Ok(line_page_json(
+            json!({ "device": device }),
+            &page.lines,
+            page.has_more,
+            query.before_id.is_some(),
+            total,
+            older,
+        ));
     }
     let Some(session_id) = query.session_id else {
         return Err(ApiError::bad("需要 session_id 或 device"));
     };
+    if seek {
+        let page = if let Some(skip) = query.skip {
+            db.session_lines_skip(session_id, skip, limit)
+        } else if query.from.as_deref() == Some("oldest") {
+            db.session_lines_after(session_id, None, limit)
+        } else {
+            db.session_lines_after(session_id, query.after_id, limit)
+        }
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+        let total = if query.total.unwrap_or(false) {
+            Some(
+                db.count_session_lines(session_id)
+                    .map_err(|err| ApiError::internal(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let older = page
+            .lines
+            .first()
+            .map(|line| {
+                db.count_session_lines_before(session_id, line.id)
+                    .map_err(|err| ApiError::internal(err.to_string()))
+            })
+            .transpose()?;
+        return Ok(line_page_json(
+            json!({ "session_id": session_id }),
+            &page.lines,
+            page.has_older,
+            page.has_newer,
+            total,
+            older,
+        ));
+    }
     let (rows, has_more) = if let (Some(from_ns), Some(to_ns)) = (&query.from_ns, &query.to_ns) {
         let mut rows = db
             .lines_overlapping(session_id, parse_ns(from_ns)?, parse_ns(to_ns)?, limit + 1)
@@ -645,12 +746,51 @@ fn load_lines(app: &App, query: &LineQuery) -> Result<Value, ApiError> {
             .map_err(|err| ApiError::internal(err.to_string()))?;
         (page.lines, page.has_more)
     };
-    Ok(json!({
-        "ok": true,
-        "session_id": session_id,
-        "has_more": has_more,
-        "lines": rows.iter().map(line_json).collect::<Vec<_>>(),
-    }))
+    let total = if query.total.unwrap_or(false) {
+        Some(
+            db.count_session_lines(session_id)
+                .map_err(|err| ApiError::internal(err.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let older = rows
+        .first()
+        .map(|line| {
+            db.count_session_lines_before(session_id, line.id)
+                .map_err(|err| ApiError::internal(err.to_string()))
+        })
+        .transpose()?;
+    Ok(line_page_json(
+        json!({ "session_id": session_id }),
+        &rows,
+        has_more,
+        query.before_id.is_some(),
+        total,
+        older,
+    ))
+}
+
+fn line_page_json(
+    mut extra: Value,
+    lines: &[crate::db::LineRow],
+    has_older: bool,
+    has_newer: bool,
+    total: Option<i64>,
+    older: Option<i64>,
+) -> Value {
+    extra["ok"] = json!(true);
+    extra["has_more"] = json!(has_older);
+    extra["has_older"] = json!(has_older);
+    extra["has_newer"] = json!(has_newer);
+    extra["lines"] = json!(lines.iter().map(line_json).collect::<Vec<_>>());
+    if let Some(total) = total {
+        extra["total"] = json!(total);
+    }
+    if let Some(older) = older {
+        extra["older"] = json!(older);
+    }
+    extra
 }
 
 async fn llm_help() -> Json<Value> {
@@ -1351,6 +1491,8 @@ struct LimitQuery {
 struct ChunkQuery {
     session_id: i64,
     before_id: Option<i64>,
+    after_id: Option<i64>,
+    from: Option<String>,
     max_bytes: Option<usize>,
     from_ns: Option<String>,
     to_ns: Option<String>,
@@ -1361,8 +1503,12 @@ struct LineQuery {
     session_id: Option<i64>,
     device: Option<String>,
     before_id: Option<i64>,
+    after_id: Option<i64>,
+    skip: Option<usize>,
+    from: Option<String>,
     exclude_session: Option<i64>,
     limit: Option<usize>,
+    total: Option<bool>,
     from_ns: Option<String>,
     to_ns: Option<String>,
 }
@@ -1729,6 +1875,107 @@ mod tests {
         assert_eq!(older["lines"].as_array().unwrap().len(), 1);
         assert_eq!(older["lines"][0]["text"], "one");
         assert_eq!(older["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn lines_and_chunks_seek_from_either_end() {
+        let tmp = temp_db();
+        let session = tmp
+            .db
+            .insert_session(
+                &PortConfig {
+                    device: "/dev/ttyUSB0".into(),
+                    baud: 115200,
+                    data_bits: 8,
+                    parity: "none".into(),
+                    stop_bits: "1".into(),
+                    flow: "none".into(),
+                    dtr: false,
+                    rts: false,
+                    exclusive: true,
+                },
+                Stamp {
+                    wall_ns: 1_700_000_000_000_000_000,
+                    mono_ns: 10,
+                },
+            )
+            .unwrap();
+        let mut asm = LineAssembler::new(Dir::Rx);
+        for i in 0..5 {
+            tmp.db
+                .commit_chunk(
+                    session.id,
+                    Dir::Rx,
+                    Stamp {
+                        wall_ns: 1_700_000_000_000_000_000 + i,
+                        mono_ns: 20 + i,
+                    },
+                    format!("row{i}\n").as_bytes(),
+                    None,
+                    &mut asm,
+                )
+                .unwrap();
+        }
+        let app = App::new(Arc::clone(&tmp.db));
+        let (status, oldest) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri(format!(
+                    "/api/lines?session_id={}&from=oldest&limit=2&total=true",
+                    session.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{oldest}");
+        assert_eq!(oldest["lines"][0]["text"], "row0");
+        assert_eq!(oldest["lines"][1]["text"], "row1");
+        assert_eq!(oldest["has_older"], false);
+        assert_eq!(oldest["has_newer"], true);
+        assert_eq!(oldest["total"], 5);
+        assert_eq!(oldest["older"], 0);
+        let after = oldest["lines"][1]["id"].as_i64().unwrap();
+        let (status, newer) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri(format!(
+                    "/api/lines?device=/dev/ttyUSB0&after_id={after}&limit=2&total=true"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{newer}");
+        assert_eq!(newer["lines"][0]["text"], "row2");
+        assert_eq!(newer["older"], 2);
+        let (status, skipped) = llm_body(
+            app.clone(),
+            Request::builder()
+                .uri("/api/lines?device=/dev/ttyUSB0&skip=3&limit=2&total=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{skipped}");
+        assert_eq!(skipped["lines"][0]["text"], "row3");
+        assert_eq!(skipped["has_newer"], false);
+        assert_eq!(skipped["has_older"], true);
+        let (status, head) = llm_body(
+            app,
+            Request::builder()
+                .uri(format!(
+                    "/api/chunks?session_id={}&from=oldest&max_bytes=8",
+                    session.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{head}");
+        assert_eq!(head["truncated"], false);
+        assert_eq!(head["has_newer"], true);
+        assert!(!head["chunks"].as_array().unwrap().is_empty());
     }
 
     #[cfg(unix)]

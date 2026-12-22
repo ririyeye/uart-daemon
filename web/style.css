@@ -107,6 +107,26 @@ input:focus, select:focus, button:focus-visible {
 
 .status { color: var(--muted); min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .status #status-text { color: var(--text); }
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+  color: var(--muted);
+}
+.pager #page-info { color: var(--text); min-width: 12rem; }
+.pager-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pager-field input { width: 4.5rem; }
+.pager-field.hidden { display: none; }
 #note { color: var(--warn); }
 .spacer { flex: 1; }
 .dot {
@@ -168,6 +188,7 @@ footer #line { flex: 1; min-width: 0; font-family: ui-monospace, "Sarasa Mono SC
 
 @media (max-width: 600px) {
   footer .hint { display: none; }
+  .pager #page-info { min-width: 0; flex: 1 1 100%; }
 }
 
 .xterm { height: 100%; }
