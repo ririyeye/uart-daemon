@@ -124,6 +124,7 @@ for (const el of [baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBo
   el.addEventListener("change", savePrefs);
 }
 
+setupBaudMenu();
 loadPrefs();
 applyMode();
 // Toolbar wrapping and status updates can resize the terminal without a window resize.

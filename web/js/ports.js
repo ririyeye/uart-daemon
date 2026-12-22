@@ -1,6 +1,81 @@
+const BAUD_RATES = [
+  110, 300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600,
+  115200, 128000, 230400, 256000, 460800, 500000, 576000, 921600,
+  1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
+];
+
 function viewDevice(path) {
   if (!path) return;
   subscribe({ t: "subscribe_device", device: path });
+}
+
+function fillBaudMenu() {
+  baudMenu.replaceChildren();
+  for (const rate of BAUD_RATES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.baud = String(rate);
+    btn.textContent = String(rate);
+    btn.setAttribute("role", "option");
+    baudMenu.appendChild(btn);
+  }
+}
+
+function markBaudMenu() {
+  const current = baudInput.value.trim();
+  for (const btn of baudMenu.querySelectorAll("button")) {
+    btn.classList.toggle("current", btn.dataset.baud === current);
+  }
+}
+
+function placeBaudMenu() {
+  const rect = baudCombo.getBoundingClientRect();
+  baudMenu.style.left = `${Math.round(rect.left)}px`;
+  baudMenu.style.top = `${Math.round(rect.bottom + 4)}px`;
+  baudMenu.style.minWidth = `${Math.round(rect.width)}px`;
+}
+
+function setBaudMenu(open) {
+  const show = !!open && !baudInput.disabled;
+  baudMenu.classList.toggle("hidden", !show);
+  baudToggle.setAttribute("aria-expanded", show ? "true" : "false");
+  if (!show) return;
+  markBaudMenu();
+  placeBaudMenu();
+  baudMenu.querySelector("button.current")?.scrollIntoView({ block: "nearest" });
+}
+
+function setupBaudMenu() {
+  fillBaudMenu();
+  baudToggle.addEventListener("click", (event) => {
+    event.preventDefault();
+    setBaudMenu(baudMenu.classList.contains("hidden"));
+    if (!baudInput.disabled) baudInput.focus();
+  });
+  baudInput.addEventListener("input", markBaudMenu);
+  baudInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") setBaudMenu(false);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setBaudMenu(true);
+    }
+  });
+  baudMenu.addEventListener("mousedown", (event) => event.preventDefault());
+  baudMenu.addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-baud]");
+    if (!btn) return;
+    baudInput.value = btn.dataset.baud;
+    setBaudMenu(false);
+    savePrefs();
+    baudInput.focus();
+  });
+  document.addEventListener("click", (event) => {
+    if (!event.target.closest("#baud-combo") && !event.target.closest("#baud-menu")) setBaudMenu(false);
+  });
+  window.addEventListener("resize", () => {
+    if (!baudMenu.classList.contains("hidden")) placeBaudMenu();
+  });
+  document.querySelector(".controls")?.addEventListener("scroll", () => setBaudMenu(false), { passive: true });
 }
 
 function samePort(a, b) {
@@ -34,9 +109,9 @@ function comName(path) {
 
 async function openPort() {
   const device = deviceSel.value.trim();
-  const baud = Number(baudInput.value);
+  const baud = Number(baudInput.value.trim());
   if (!device) return setError("先选择串口");
-  if (!Number.isFinite(baud) || baud <= 0) return setError("波特率无效");
+  if (!Number.isInteger(baud) || baud < 1 || baud > 12_000_000) return setError("波特率无效");
   setBusy(true);
   savePrefs();
   try {
@@ -215,6 +290,8 @@ function syncPortFrame() {
   for (const el of [baudInput, bitsSel, paritySel, stopSel, flowSel, dtrBox, rtsBox]) {
     el.disabled = !!live || !path;
   }
+  baudToggle.disabled = baudInput.disabled;
+  if (baudInput.disabled) setBaudMenu(false);
 }
 
 function setError(message) {

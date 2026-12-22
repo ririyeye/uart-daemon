@@ -103,6 +103,44 @@ input:focus, select:focus, button:focus-visible {
 .field input, .field select { color: var(--text); min-width: 0; }
 #device, #baud { font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace; }
 #device { min-width: 9rem; }
+.baud-combo { display: flex; align-items: stretch; }
+.baud-combo input {
+  width: 7.2rem;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+#baud-toggle {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+  padding: 6px 8px;
+  color: var(--muted);
+}
+.baud-menu {
+  position: fixed;
+  z-index: 30;
+  max-height: 18rem;
+  overflow: auto;
+  padding: 4px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.baud-menu button {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  padding: 5px 8px;
+  font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace;
+}
+.baud-menu button:hover,
+.baud-menu button.current {
+  background: #243044;
+}
 .check { display: flex; align-items: center; gap: 4px; color: var(--muted); }
 
 .status { color: var(--muted); min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
