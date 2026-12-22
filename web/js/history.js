@@ -1,6 +1,7 @@
 function requestOlderHistory() {
   if (state.pageMode) {
-    goPage("prev");
+    if (state.loadingHistory || (state.mode === "terminal" && state.rendering)) return;
+    goPage("prev", undefined, { scroll: "end" });
     return;
   }
   if (state.awaitingBacklog || state.loadingHistory || (state.mode === "terminal" && state.rendering)) return;
@@ -18,6 +19,11 @@ function requestOlderHistory() {
     return;
   }
   loadPage(kind, state.generation, true);
+}
+
+function requestNewerHistory() {
+  if (!state.pageMode || state.loadingHistory || (state.mode === "terminal" && state.rendering)) return;
+  goPage("next");
 }
 
 function pinWindow() {

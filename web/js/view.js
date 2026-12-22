@@ -35,7 +35,8 @@ function renderTerminal(options) {
     if (gen !== state.renderGen) return;
     state.rendering = false;
     if (options?.previousBase != null) term.scrollToLine(Math.max(0, term.buffer.active.baseY - options.previousBase));
-    else if (options) term.scrollToLine(anchorRow);
+    else if (options?.anchorId != null || options?.chunkAnchor != null) term.scrollToLine(anchorRow);
+    else if (state.pageMode && options?.scroll === "end") term.scrollToBottom();
     else if (state.pageMode) term.scrollToTop();
     else term.scrollToBottom();
   };
@@ -70,7 +71,7 @@ function renderLog(options) {
   if (state.showMarker) parts.splice(marker, 0, "—— 以上是历史数据 ——");
   logEl.textContent = parts.join("\n");
   if (state.pageMode) {
-    logEl.scrollTop = 0;
+    logEl.scrollTop = options?.scroll === "end" ? logEl.scrollHeight : 0;
   } else if (anchorId != null) {
     let index = state.lines.findIndex((line) => line.id === anchorId);
     if (state.showMarker && marker <= index) index++;
@@ -81,7 +82,7 @@ function renderLog(options) {
   }
 }
 
-function renderHex() {
+function renderHex(options) {
   const stick = nearBottom(hexEl);
   let addr = state.baseOffset;
   let text = "";
@@ -95,7 +96,7 @@ function renderHex() {
     addr += chunk.bytes.length;
   }
   hexEl.textContent = text;
-  if (state.pageMode) hexEl.scrollTop = 0;
+  if (state.pageMode) hexEl.scrollTop = options?.scroll === "end" ? hexEl.scrollHeight : 0;
   else if (stick) hexEl.scrollTop = hexEl.scrollHeight;
 }
 

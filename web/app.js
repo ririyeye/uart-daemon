@@ -1,22 +1,37 @@
 termEl.addEventListener("wheel", (event) => {
-  if (state.mode !== "terminal" || event.deltaY >= 0) return;
-  pinWindow();
-  if (term.buffer.active.viewportY > 0) return;
-  event.preventDefault();
-  requestOlderHistory();
+  if (state.mode !== "terminal") return;
+  if (event.deltaY < 0) {
+    pinWindow();
+    if (term.buffer.active.viewportY > 0) return;
+    event.preventDefault();
+    requestOlderHistory();
+    return;
+  }
+  if (event.deltaY > 0 && state.pageMode &&
+      term.buffer.active.viewportY >= term.buffer.active.baseY) {
+    event.preventDefault();
+    requestNewerHistory();
+  }
 }, { capture: true, passive: false });
 logEl.addEventListener("wheel", (event) => {
-  if (state.mode !== "log" || event.deltaY >= 0) return;
-  pinWindow();
-  if (logEl.scrollTop > 0) return;
-  event.preventDefault();
-  requestOlderHistory();
+  if (state.mode !== "log") return;
+  if (event.deltaY < 0) {
+    pinWindow();
+    if (logEl.scrollTop > 0) return;
+    event.preventDefault();
+    requestOlderHistory();
+    return;
+  }
+  if (event.deltaY > 0 && state.pageMode && nearBottom(logEl)) {
+    event.preventDefault();
+    requestNewerHistory();
+  }
 }, { capture: true, passive: false });
 hexEl.addEventListener("wheel", (event) => {
   if (state.mode !== "hex" || !state.pageMode) return;
   if (event.deltaY < 0 && hexEl.scrollTop <= 0) {
     event.preventDefault();
-    goPage("prev");
+    goPage("prev", undefined, { scroll: "end" });
   } else if (event.deltaY > 0 && nearBottom(hexEl)) {
     event.preventDefault();
     goPage("next");

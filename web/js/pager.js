@@ -37,7 +37,7 @@ async function fetchJson(url) {
   return body;
 }
 
-function applyLinePage(body) {
+function applyLinePage(body, view) {
   const lines = body.lines || [];
   state.pageMode = true;
   state.pinned = true;
@@ -53,13 +53,13 @@ function applyLinePage(body) {
   state.chunks = [];
   state.truncated = false;
   state.showMarker = false;
-  if (state.mode === "terminal") renderTerminal();
-  if (state.mode === "log") renderLog();
+  if (state.mode === "terminal") renderTerminal(view);
+  if (state.mode === "log") renderLog(view);
   updateEmpty();
   renderStatus();
 }
 
-function applyChunkPage(body) {
+function applyChunkPage(body, view) {
   const chunks = (body.chunks || []).map(decodeChunk);
   state.pageMode = true;
   state.pinned = true;
@@ -71,7 +71,7 @@ function applyChunkPage(body) {
   state.baseOffset = Number(body.base_offset || 0);
   state.truncated = !!body.truncated;
   state.historyLines = [];
-  renderHex();
+  renderHex(view);
   updateEmpty();
   renderStatus();
 }
@@ -153,7 +153,7 @@ function syncPager() {
   else pageInfo.textContent = `最新窗口 · 第 ${page}–${pages} 页 · 共 ${total} 行 · ${span}`;
 }
 
-async function goPage(action, page) {
+async function goPage(action, page, view) {
   if (state.awaitingBacklog || state.loadingHistory) return;
   if (action === "last") {
     state.scope = "";
@@ -164,8 +164,8 @@ async function goPage(action, page) {
   state.loadingHistory = true;
   syncPager();
   try {
-    if (state.mode === "hex") await goChunkPage(action, gen);
-    else await goLinePage(action, gen, page);
+    if (state.mode === "hex") await goChunkPage(action, gen, view);
+    else await goLinePage(action, gen, page, view);
   } catch (err) {
     if (gen === state.generation) showToast(`${err}，可再点一次翻页`);
   } finally {
@@ -174,7 +174,7 @@ async function goPage(action, page) {
   }
 }
 
-async function goLinePage(action, gen, page) {
+async function goLinePage(action, gen, page, view) {
   const size = currentPageSize();
   const query = lineScopeQuery();
   if (![...query.keys()].length) return;
@@ -214,10 +214,10 @@ async function goLinePage(action, gen, page) {
     subscribe(state.target);
     return;
   }
-  applyLinePage(body);
+  applyLinePage(body, view);
 }
 
-async function goChunkPage(action, gen) {
+async function goChunkPage(action, gen, view) {
   if (!state.viewedId) return;
   const query = new URLSearchParams({ session_id: String(state.viewedId), max_bytes: String(TAIL) });
   const { first, last } = visibleChunkBounds();
@@ -253,7 +253,7 @@ async function goChunkPage(action, gen) {
     subscribe(state.target);
     return;
   }
-  applyChunkPage(body);
+  applyChunkPage(body, view);
 }
 
 async function walkChunkPages(direction, steps, gen) {
