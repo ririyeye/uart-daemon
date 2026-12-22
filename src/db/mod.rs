@@ -5,7 +5,7 @@
 //! - `lines`：从 chunk 切出来的文本索引。`text` 是有损 UTF-8。
 //!   内容字节是 `[start_off, end_off)`，不含换行；`break_*` 指向 `\n` 或 `\r`。
 //!   同一行可以跨多个 chunk。用 [`reconstruct_line`] 能把原文切回来。
-//! - 库文件加上 WAL 超过 [`MAX_DB_BYTES`] 时，按 `chunks.id` 从最早的记录删掉约
+//! - 库文件加上 WAL 超过上限时（默认 [`MAX_DB_BYTES`]），按 `chunks.id` 从最早的记录删掉约
 //!   [`PRUNE_BYTES`] 的原始字节，并删掉指向这些字节的文本行。写入不中断。
 
 mod chunks;
@@ -28,9 +28,9 @@ use schema::{apply_page_cap, migrate, try_enable_incremental, tune};
 
 #[allow(unused_imports)]
 pub use types::{
-    clamp_tail_bytes, reconstruct_line, ChunkRow, ChunkWindow, Committed, HistoryPage, LineRow,
-    SavedPort, SeekPage, SessionRow, DEFAULT_TAIL_BYTES, HISTORY_LINES, MAX_DB_BYTES,
-    MAX_TAIL_BYTES, PRUNE_BYTES, TAIL_LINES,
+    clamp_tail_bytes, prune_bytes_for, reconstruct_line, ChunkRow, ChunkWindow, Committed,
+    HistoryPage, LineRow, SavedPort, SeekPage, SessionRow, DEFAULT_TAIL_BYTES, HISTORY_LINES,
+    MAX_DB_BYTES, MAX_TAIL_BYTES, PRUNE_BYTES, TAIL_LINES,
 };
 
 pub struct Db {
@@ -42,8 +42,16 @@ pub struct Db {
 }
 
 impl Db {
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_limited(path, MAX_DB_BYTES, PRUNE_BYTES)
+    pub fn open_max(path: &Path, max_bytes: u64) -> anyhow::Result<Self> {
+        Self::open_limited(path, max_bytes, prune_bytes_for(max_bytes))
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub fn prune_bytes(&self) -> u64 {
+        self.prune_bytes
     }
 
     fn open_limited(path: &Path, max_bytes: u64, prune_bytes: u64) -> anyhow::Result<Self> {
@@ -120,7 +128,7 @@ pub(crate) fn temp_db() -> TempDb {
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("uart-daemon-{}-{n}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let db = std::sync::Arc::new(Db::open(&path).expect("temp db"));
+    let db = std::sync::Arc::new(Db::open_max(&path, MAX_DB_BYTES).expect("temp db"));
     TempDb {
         db,
         _files: TempDbFiles(path),

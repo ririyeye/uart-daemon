@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long, default_value = "uart-data/uart.db")]
     db: PathBuf,
 
+    /// 数据库文件加上 WAL 的大小上限。超出后从最早的记录删除一段
+    #[arg(long, default_value = "4G", value_parser = parse_db_max, value_name = "SIZE")]
+    db_max: u64,
+
     /// 启动后立即打开的串口。不填就等网页或 API
     #[arg(long)]
     device: Option<String>,
@@ -98,7 +102,7 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
     } else {
         std::env::current_dir()?.join(&cli.db)
     };
-    let db = Arc::new(Db::open(&db_path)?);
+    let db = Arc::new(Db::open_max(&db_path, cli.db_max)?);
     let app = App::new(db);
 
     if let Some(device) = cli.device.clone() {
@@ -148,8 +152,10 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
     let bound = listener.local_addr()?;
     println!("uart-daemon  http://{bound}/");
     println!(
-        "数据库       {}（上限 4GB，超出后从最早的记录删除约 500MB）",
-        db_path.display()
+        "数据库       {}（上限 {}，超出后从最早的记录删除约 {}）",
+        db_path.display(),
+        format_bytes(app.db().max_bytes()),
+        format_bytes(app.db().prune_bytes())
     );
     if !bound.ip().is_loopback() {
         println!("警告         监听地址不是本机回环，服务没有鉴权，同网段可以读写串口");
@@ -182,4 +188,97 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     ctrl_c.await;
+}
+
+const MIN_DB_BYTES: u64 = 64 * 1024;
+
+fn parse_db_max(raw: &str) -> Result<u64, String> {
+    let bytes = parse_byte_size(raw)?;
+    if bytes < MIN_DB_BYTES {
+        return Err("数据库上限至少为 64KB".into());
+    }
+    Ok(bytes)
+}
+
+fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("大小不能为空".into());
+    }
+    let upper = text.to_ascii_uppercase();
+    let (digits, mul) = split_size_unit(&upper).ok_or_else(|| format!("无法识别大小: {raw}"))?;
+    let digits = digits.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("无法识别大小: {raw}"));
+    }
+    let value: u64 = digits.parse().map_err(|_| format!("大小超出范围: {raw}"))?;
+    value
+        .checked_mul(mul)
+        .ok_or_else(|| format!("大小超出范围: {raw}"))
+}
+
+fn split_size_unit(upper: &str) -> Option<(&str, u64)> {
+    const UNITS: &[(&str, u64)] = &[
+        ("GIB", 1024 * 1024 * 1024),
+        ("MIB", 1024 * 1024),
+        ("KIB", 1024),
+        ("GB", 1024 * 1024 * 1024),
+        ("MB", 1024 * 1024),
+        ("KB", 1024),
+        ("G", 1024 * 1024 * 1024),
+        ("M", 1024 * 1024),
+        ("K", 1024),
+        ("B", 1),
+    ];
+    for (suffix, mul) in UNITS {
+        if let Some(digits) = upper.strip_suffix(suffix) {
+            return Some((digits, *mul));
+        }
+    }
+    Some((upper, 1))
+}
+
+fn format_bytes(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if n >= GB && n % GB == 0 {
+        format!("{}GB", n / GB)
+    } else if n >= MB && n % MB == 0 {
+        format!("{}MB", n / MB)
+    } else if n >= KB && n % KB == 0 {
+        format!("{}KB", n / KB)
+    } else {
+        format!("{n}B")
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use crate::db::{prune_bytes_for, MAX_DB_BYTES, PRUNE_BYTES};
+
+    #[test]
+    fn db_max_defaults_to_4g() {
+        let cli = Cli::try_parse_from(["uart-daemon"]).unwrap();
+        assert_eq!(cli.db_max, MAX_DB_BYTES);
+        assert_eq!(prune_bytes_for(cli.db_max), PRUNE_BYTES);
+    }
+
+    #[test]
+    fn db_max_accepts_human_sizes() {
+        let cli = Cli::try_parse_from(["uart-daemon", "--db-max", "8G"]).unwrap();
+        assert_eq!(cli.db_max, 8 * 1024 * 1024 * 1024);
+        let cli = Cli::try_parse_from(["uart-daemon", "--db-max", "512MB"]).unwrap();
+        assert_eq!(cli.db_max, 512 * 1024 * 1024);
+        assert_eq!(parse_byte_size("64kb").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("1048576").unwrap(), 1_048_576);
+    }
+
+    #[test]
+    fn db_max_rejects_too_small_or_invalid() {
+        assert!(parse_db_max("32K").is_err());
+        assert!(parse_db_max("4GB extra").is_err());
+        assert!(Cli::try_parse_from(["uart-daemon", "--db-max", "nope"]).is_err());
+    }
 }

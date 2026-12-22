@@ -329,7 +329,7 @@ fn existing_database_starts_reclaiming_free_pages() {
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute_batch("PRAGMA user_version = 2").unwrap();
     }
-    let db = std::sync::Arc::new(Db::open(&path).unwrap());
+    let db = std::sync::Arc::new(Db::open_max(&path, MAX_DB_BYTES).unwrap());
     let tmp = TempDb {
         db,
         _files: TempDbFiles(path),
@@ -424,4 +424,28 @@ fn drops_oldest_records_when_the_database_reaches_the_cap() {
         page_count as u64 * page_size as u64 <= max_bytes,
         "page_count={page_count} page_size={page_size}"
     );
+}
+
+#[test]
+fn default_cap_prunes_about_500mb() {
+    assert_eq!(prune_bytes_for(MAX_DB_BYTES), PRUNE_BYTES);
+    assert_eq!(prune_bytes_for(8 * 1024 * 1024 * 1024), 1000 * 1024 * 1024);
+    let small = prune_bytes_for(64 * 1024);
+    assert!(small > 0 && small < 64 * 1024);
+}
+
+#[test]
+fn open_max_uses_the_requested_cap() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("uart-daemon-max-{}-{n}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Db::open_max(&path, 2 * 1024 * 1024).unwrap();
+    assert_eq!(db.max_bytes(), 2 * 1024 * 1024);
+    assert_eq!(db.prune_bytes(), prune_bytes_for(2 * 1024 * 1024));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(super::prune::sidecar(&path, "-wal"));
+    let _ = std::fs::remove_file(super::prune::sidecar(&path, "-shm"));
 }

@@ -18,10 +18,20 @@ pub const TAIL_LINES: usize = 800;
 /// 打开页面时先拿这么多行更早的文本，翻页也按这个大小。
 pub const HISTORY_LINES: usize = 200;
 
-/// 数据库文件、WAL、共享内存加在一起的上限。
+/// 数据库文件、WAL、共享内存加在一起的默认上限。可用启动参数改掉。
 pub const MAX_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// 触顶之后一次删掉的最早原始字节。留出一段空页，避免每写一条就删一次。
+/// 默认上限下，触顶之后一次删掉的最早原始字节。留出一段空页，避免每写一条就删一次。
 pub const PRUNE_BYTES: u64 = 500 * 1024 * 1024;
+
+/// 上限改了之后，按默认的 4GB / 500MB 比例算出一次删除量。
+pub fn prune_bytes_for(max_bytes: u64) -> u64 {
+    const MIN_PRUNE: u64 = 16 * 1024;
+    let scaled = ((max_bytes as u128) * (PRUNE_BYTES as u128) / (MAX_DB_BYTES as u128)) as u64;
+    scaled
+        .max(MIN_PRUNE)
+        .min(max_bytes.saturating_sub(1))
+        .max(1)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {

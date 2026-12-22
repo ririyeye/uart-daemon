@@ -15,7 +15,7 @@
 - **状态保持**：上次的串口参数会保存，下次启动自动尝试恢复。
 - **热插拔**：自动刷新串口列表，板卡插拔后不用重启。
 - **供程序/LLM 调用的 HTTP 接口**：`/api/llm/status`、`/api/llm/ports`、`/api/llm/start`、`/api/llm/stop`、`/api/llm/send`、`/api/llm/lines`、`/api/llm/history`，用 `GET /api/llm` 获取用法。
-- **磁盘有上限**：数据库超过 4 GB 后从最早记录开始删除约 500 MB。
+- **磁盘有上限**：数据库默认超过 4 GB 后从最早记录开始删除约 500 MB。可用 `--db-max` 改上限。
 
 ## 构建与运行
 
@@ -45,6 +45,7 @@ cargo build --release --locked
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:48710` | 监听地址 |
 | `--db` | `uart-data/uart.db` | SQLite 路径 |
+| `--db-max` | `4G` | 数据库文件加上 WAL 的大小上限，例如 `8G`、`512MB` |
 | `--device` | 无 | 启动后立即打开的串口 |
 | `--baud` | `115200` | 波特率 |
 | `--data-bits` | `8` | 5/6/7/8 |
