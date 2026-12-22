@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS lines (
 );
 CREATE INDEX IF NOT EXISTS idx_lines_session ON lines(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_lines_time ON lines(session_id, start_wall_ns, end_wall_ns);
+CREATE INDEX IF NOT EXISTS idx_lines_start_chunk ON lines(start_chunk_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_device ON sessions(device);
 
 CREATE TABLE IF NOT EXISTS saved_port (
@@ -95,20 +96,32 @@ CREATE TABLE IF NOT EXISTS saved_port (
 );
 ";
 
+const MIGRATE_V2_TO_V3: &str = "
+CREATE INDEX IF NOT EXISTS idx_lines_start_chunk ON lines(start_chunk_id);
+";
+
 pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<()> {
     match version {
         0 => {
             conn.execute_batch(SCHEMA).context("创建数据库表失败")?;
-            conn.execute_batch("PRAGMA user_version = 2")
+            conn.execute_batch("PRAGMA user_version = 3")
                 .context("写入数据库版本失败")?;
         }
         1 => {
             conn.execute_batch(MIGRATE_V1_TO_V2)
                 .context("升级到版本 2 失败")?;
-            conn.execute_batch("PRAGMA user_version = 2")
+            conn.execute_batch(MIGRATE_V2_TO_V3)
+                .context("升级到版本 3 失败")?;
+            conn.execute_batch("PRAGMA user_version = 3")
                 .context("写入数据库版本失败")?;
         }
-        2 => {}
+        2 => {
+            conn.execute_batch(MIGRATE_V2_TO_V3)
+                .context("升级到版本 3 失败")?;
+            conn.execute_batch("PRAGMA user_version = 3")
+                .context("写入数据库版本失败")?;
+        }
+        3 => {}
         other => anyhow::bail!("数据库版本 {other} 与当前程序不兼容"),
     }
     Ok(())

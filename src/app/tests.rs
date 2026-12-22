@@ -19,9 +19,10 @@ fn stale_browser_input_never_reaches_the_current_write_queue() {
         stop: Arc::new(AtomicBool::new(false)),
         write_tx,
         wake,
-        join: Some(std::thread::spawn(move || {
+        io_join: Some(std::thread::spawn(move || {
             let _ = finished.recv();
         })),
+        db_join: None,
         stats: Arc::new(Stats::new()),
     });
     assert!(app.write_if_current(b"old", "web", Some(1)).is_err());
@@ -40,6 +41,87 @@ fn pty_roundtrip_keeps_time_and_raw_bytes() {
     let path = slave.name().expect("slave path");
     drop(slave);
     roundtrip(master, path);
+}
+
+#[cfg(unix)]
+#[test]
+fn serial_io_stays_responsive_while_db_writer_is_blocked() {
+    let (mut master, slave) = serialport::TTYPort::pair().expect("pty");
+    let path = slave.name().expect("slave path");
+    drop(slave);
+
+    let tmp = temp_db();
+    let app = App::new(Arc::clone(&tmp.db));
+    let session = app
+        .open(PortConfig {
+            device: path,
+            baud: 115200,
+            data_bits: 8,
+            parity: "none".into(),
+            stop_bits: "1".into(),
+            flow: "none".into(),
+            dtr: false,
+            rts: false,
+            exclusive: false,
+        })
+        .expect("打开采集串口");
+
+    // 占住数据库写连接，模拟 SQLite 长时间清理/刷盘卡顿。
+    let writer_guard = tmp.db.lock_writer_for_test();
+
+    let rx_payload = b"rx-during-stall\n";
+    let tx_payload = b"tx-during-stall\r";
+    master.write_all(rx_payload).unwrap();
+    app.write_if_current(tx_payload, "test", Some(session.id))
+        .unwrap();
+
+    // 在数据库写锁仍未释放的情况下，串口 TX 必须立刻发出并被对端收到。
+    master.set_timeout(Duration::from_millis(100)).unwrap();
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !got.windows(tx_payload.len()).any(|w| w == tx_payload) {
+        let mut buf = [0u8; 64];
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(err) => panic!("read master: {err}"),
+        }
+    }
+    assert!(
+        got.windows(tx_payload.len()).any(|w| w == tx_payload),
+        "DB 卡顿时串口 TX 未及时送出: {got:?}"
+    );
+
+    // 串口 RX 同样必须立刻被采集线程读走并计入实时统计（同时读连接不阻塞）。
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let status = app.status().unwrap();
+        if status.rx_bytes >= rx_payload.len() as u64 && status.tx_bytes >= tx_payload.len() as u64
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DB 卡顿时串口 RX/状态统计被阻塞: rx={} tx={}",
+            status.rx_bytes,
+            status.tx_bytes
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(tmp.db.lines_tail(session.id, 10).unwrap().is_empty());
+
+    // 释放写锁后，缓冲里的 RX/TX 数据应完整落库，不丢字节。
+    drop(writer_guard);
+    let rx_line = wait_line(&tmp.db, session.id, "rx-during-stall");
+    let tx_line = wait_line(&tmp.db, session.id, "tx-during-stall");
+    assert_eq!(rx_line.dir, Dir::Rx);
+    assert_eq!(tx_line.dir, Dir::Tx);
+
+    app.close_if_current(Some(session.id)).unwrap();
+    let ended = tmp.db.session(session.id).unwrap().unwrap();
+    assert_eq!(ended.rx_bytes, rx_payload.len() as i64);
+    assert_eq!(ended.tx_bytes, tx_payload.len() as i64);
 }
 
 #[cfg(windows)]

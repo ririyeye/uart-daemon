@@ -343,6 +343,111 @@ fn existing_database_starts_reclaiming_free_pages() {
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
     assert_eq!(journal.to_lowercase(), "wal");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
+    let has_idx: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_lines_start_chunk'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_idx, 1);
+}
+
+#[test]
+fn commit_chunks_batches_mixed_directions_and_rolls_back_asm_on_error() {
+    let tmp = temp_db();
+    let session = tmp.db.insert_session(&cfg(), stamp(1)).unwrap();
+    let mut rx_asm = LineAssembler::new(Dir::Rx);
+    let mut tx_asm = LineAssembler::new(Dir::Tx);
+    let batch = [
+        PendingChunk {
+            dir: Dir::Rx,
+            ts: stamp(10),
+            data: b"hel",
+            source: None,
+        },
+        PendingChunk {
+            dir: Dir::Tx,
+            ts: stamp(11),
+            data: b"cmd\r",
+            source: Some("llm"),
+        },
+        PendingChunk {
+            dir: Dir::Rx,
+            ts: stamp(12),
+            data: b"lo\npart",
+            source: None,
+        },
+    ];
+    let committed = tmp
+        .db
+        .commit_chunks(session.id, &batch, &mut rx_asm, &mut tx_asm)
+        .unwrap();
+    assert_eq!(committed.len(), 3);
+    assert!(committed[0].lines.is_empty());
+    assert_eq!(committed[1].lines[0].text, "cmd");
+    assert_eq!(committed[1].lines[0].dir, Dir::Tx);
+    assert_eq!(committed[2].lines[0].text, "hello");
+    assert_eq!(committed[2].lines[0].start_chunk_id, committed[0].chunk_id);
+    assert_eq!(committed[2].lines[0].end_chunk_id, committed[2].chunk_id);
+
+    let stored = tmp.db.session(session.id).unwrap().unwrap();
+    assert_eq!(stored.rx_bytes, (b"hel".len() + b"lo\npart".len()) as i64);
+    assert_eq!(stored.tx_bytes, b"cmd\r".len() as i64);
+
+    // 事务失败（无效 session_id 触发外键失败）不得污染尚未结束的 rx_asm 状态。
+    let bad = [PendingChunk {
+        dir: Dir::Rx,
+        ts: stamp(13),
+        data: b"-bad\n",
+        source: None,
+    }];
+    assert!(tmp
+        .db
+        .commit_chunks(session.id + 999, &bad, &mut rx_asm, &mut tx_asm)
+        .is_err());
+
+    let follow = [PendingChunk {
+        dir: Dir::Rx,
+        ts: stamp(14),
+        data: b"-ok\n",
+        source: None,
+    }];
+    let committed2 = tmp
+        .db
+        .commit_chunks(session.id, &follow, &mut rx_asm, &mut tx_asm)
+        .unwrap();
+    assert_eq!(committed2[0].lines[0].text, "part-ok");
+    assert_eq!(committed2[0].lines[0].start_chunk_id, committed[2].chunk_id);
+}
+
+#[test]
+fn reader_pool_allows_parallel_reads_while_a_reader_is_held() {
+    let tmp = temp_db();
+    let session = tmp.db.insert_session(&cfg(), stamp(1)).unwrap();
+    let mut asm = LineAssembler::new(Dir::Rx);
+    tmp.db
+        .commit_chunk(session.id, Dir::Rx, stamp(2), b"ok\n", None, &mut asm)
+        .unwrap();
+
+    // 占住一个读连接，验证另一个线程的读查询不会被单读锁阻塞。
+    let _held = tmp.db.reader();
+    let db2 = std::sync::Arc::clone(&tmp.db);
+    let sid = session.id;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let lines = db2.lines_tail(sid, 10).unwrap();
+        let _ = tx.send(lines);
+    });
+    let lines = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("并发读连接被阻塞");
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "ok");
 }
 
 #[test]

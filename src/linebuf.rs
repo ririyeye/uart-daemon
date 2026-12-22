@@ -41,7 +41,7 @@ struct Anchor {
     mono_ns: i64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LineAssembler {
     dir: Dir,
     buf: Vec<u8>,

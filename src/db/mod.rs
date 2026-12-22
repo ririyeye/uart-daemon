@@ -18,11 +18,13 @@ mod schema;
 mod types;
 mod write;
 
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use anyhow::Context;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
+use tracing::warn;
 
 use schema::{apply_page_cap, migrate, try_enable_incremental, tune};
 
@@ -32,10 +34,116 @@ pub use types::{
     HistoryPage, LineRow, SavedPort, SeekPage, SessionRow, DEFAULT_TAIL_BYTES, HISTORY_LINES,
     MAX_DB_BYTES, MAX_TAIL_BYTES, PRUNE_BYTES, TAIL_LINES,
 };
+pub use write::PendingChunk;
+
+const MAX_READERS: usize = 4;
+
+struct ReaderPool {
+    path: PathBuf,
+    state: Mutex<PoolState>,
+    available: Condvar,
+}
+
+struct PoolState {
+    idle: Vec<Connection>,
+    total: usize,
+}
+
+pub(in crate::db) struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("reader connection present")
+    }
+}
+
+impl DerefMut for ReaderGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("reader connection present")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.idle.push(conn);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn new(path: PathBuf, initial: Connection) -> Self {
+        Self {
+            path,
+            state: Mutex::new(PoolState {
+                idle: vec![initial],
+                total: 1,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ReaderGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(conn) = state.idle.pop() {
+                return ReaderGuard {
+                    pool: self,
+                    conn: Some(conn),
+                };
+            }
+            if state.total < MAX_READERS {
+                state.total += 1;
+                drop(state);
+                match open_reader(&self.path) {
+                    Ok(conn) => {
+                        return ReaderGuard {
+                            pool: self,
+                            conn: Some(conn),
+                        };
+                    }
+                    Err(err) => {
+                        warn!("打开额外读连接失败，等待复用已有连接: {err:#}");
+                        state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+                        state.total -= 1;
+                        if !state.idle.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+    }
+}
+
+fn open_reader(path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("打开只读数据库连接失败: {}", path.display()))?;
+    tune(&conn, false)?;
+    Ok(conn)
+}
 
 pub struct Db {
     writer: Mutex<Connection>,
-    reader: Mutex<Connection>,
+    readers: ReaderPool,
     path: PathBuf,
     max_bytes: u64,
     prune_bytes: u64,
@@ -85,12 +193,10 @@ impl Db {
         migrate(&writer, version).with_context(|| format!("升级数据库失败: {}", path.display()))?;
         try_enable_incremental(&writer, path)?;
         apply_page_cap(&writer, max_bytes)?;
-        let reader = Connection::open(path)
-            .with_context(|| format!("打开数据库失败: {}", path.display()))?;
-        tune(&reader, false)?;
+        let reader = open_reader(path)?;
         let db = Self {
             writer: Mutex::new(writer),
-            reader: Mutex::new(reader),
+            readers: ReaderPool::new(path.to_path_buf(), reader),
             path: path.to_path_buf(),
             max_bytes,
             prune_bytes,
@@ -106,8 +212,13 @@ impl Db {
         self.writer.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn reader(&self) -> MutexGuard<'_, Connection> {
-        self.reader.lock().unwrap_or_else(|err| err.into_inner())
+    #[cfg(test)]
+    pub(crate) fn lock_writer_for_test(&self) -> MutexGuard<'_, Connection> {
+        self.writer()
+    }
+
+    fn reader(&self) -> ReaderGuard<'_> {
+        self.readers.acquire()
     }
 }
 

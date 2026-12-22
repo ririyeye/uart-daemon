@@ -11,7 +11,9 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::bus::{LiveEvent, SessionNote};
-use crate::capture::{clip_source, io_loop, Stats, WriteReq, MAX_WRITE};
+use crate::capture::{
+    clip_source, io_loop, persist_loop, CaptureQueue, Stats, WriteReq, MAX_WRITE,
+};
 use crate::config::PortConfig;
 use crate::db::{ChunkRow, Db, LineRow, SessionRow};
 use crate::serial::{open_port, wake_pair, WakeTx};
@@ -39,7 +41,8 @@ struct Capture {
     stop: Arc<AtomicBool>,
     write_tx: SyncSender<WriteReq>,
     wake: WakeTx,
-    join: Option<JoinHandle<()>>,
+    io_join: Option<JoinHandle<()>>,
+    db_join: Option<JoinHandle<()>>,
     stats: Arc<Stats>,
 }
 
@@ -47,7 +50,10 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.wake.notify();
-        if let Some(join) = self.join.take() {
+        if let Some(join) = self.io_join.take() {
+            let _ = join.join();
+        }
+        if let Some(join) = self.db_join.take() {
             let _ = join.join();
         }
     }
@@ -55,7 +61,17 @@ impl Drop for Capture {
 
 impl Capture {
     fn running(&self) -> bool {
-        self.join.as_ref().is_some_and(|join| !join.is_finished())
+        self.io_join
+            .as_ref()
+            .is_some_and(|join| !join.is_finished())
+    }
+
+    fn detach_db(mut self) {
+        if let Some(join) = self.io_join.take() {
+            let _ = join.join();
+        }
+        // 串口线程已自行结束时，让写库线程在后台把缓冲里的数据刷完即可，避免阻塞状态接口。
+        let _ = self.db_join.take();
     }
 }
 
@@ -127,40 +143,52 @@ impl App {
         let (wake_r, wake_w) = wake_pair().map_err(|err| format!("创建唤醒通道失败: {err}"))?;
         let db = Arc::clone(&self.inner.db);
         let live = self.inner.live.clone();
-        {
+        let (reaped, previous) = {
             let mut slots = self.slots();
-            self.reap(&mut slots);
-            slots.capture.take();
+            let reaped = self.reap(&mut slots);
+            let previous = slots.capture.take();
             slots.last_error = None;
+            (reaped, previous)
+        };
+        if let Some(capture) = reaped {
+            capture.detach_db();
         }
+        drop(previous);
         let session = db
             .insert_session(&cfg, stamp())
             .map_err(|err| format!("数据库错误: {err:#}"))?;
         let (write_tx, write_rx) = sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Stats::new());
-        let stop_thread = Arc::clone(&stop);
-        let stats_thread = Arc::clone(&stats);
+        let queue = Arc::new(CaptureQueue::new());
+        let session_id = session.id;
+
         let db_thread = Arc::clone(&db);
         let live_thread = live.clone();
-        let session_id = session.id;
-        let join = match std::thread::Builder::new()
-            .name("uart-io".into())
-            .spawn(move || {
-                io_loop(
-                    port,
-                    write_rx,
-                    wake_r,
-                    stop_thread,
-                    db_thread,
-                    live_thread,
-                    session_id,
-                    stats_thread,
-                )
-            }) {
+        let queue_db = Arc::clone(&queue);
+        let stats_db = Arc::clone(&stats);
+        let db_join = match std::thread::Builder::new()
+            .name("uart-db".into())
+            .spawn(move || persist_loop(session_id, db_thread, live_thread, queue_db, stats_db))
+        {
             Ok(join) => join,
             Err(err) => {
                 let _ = db.end_session(session_id, stamp());
+                return Err(format!("启动写库线程失败: {err}"));
+            }
+        };
+
+        let stop_thread = Arc::clone(&stop);
+        let queue_io = Arc::clone(&queue);
+        let stats_io = Arc::clone(&stats);
+        let io_join = match std::thread::Builder::new()
+            .name("uart-io".into())
+            .spawn(move || io_loop(port, write_rx, wake_r, stop_thread, queue_io, stats_io))
+        {
+            Ok(join) => join,
+            Err(err) => {
+                queue.finish(None, stamp());
+                let _ = db_join.join();
                 return Err(format!("启动采集线程失败: {err}"));
             }
         };
@@ -172,7 +200,8 @@ impl App {
                 stop,
                 write_tx,
                 wake: wake_w,
-                join: Some(join),
+                io_join: Some(io_join),
+                db_join: Some(db_join),
                 stats,
             });
         }
@@ -193,12 +222,15 @@ impl App {
     }
 
     pub fn close_if_current(&self, expected: Option<i64>) -> Result<(), String> {
-        let mut slots = self.slots();
-        if expected.is_some() && slots.capture.as_ref().map(|c| c.session_id) != expected {
-            return Err("串口会话已切换，请按当前状态重试".into());
-        }
-        slots.capture.take();
-        slots.last_error = None;
+        let old = {
+            let mut slots = self.slots();
+            if expected.is_some() && slots.capture.as_ref().map(|c| c.session_id) != expected {
+                return Err("串口会话已切换，请按当前状态重试".into());
+            }
+            slots.last_error = None;
+            slots.capture.take()
+        };
+        drop(old);
         Ok(())
     }
 
@@ -218,39 +250,51 @@ impl App {
         if data.len() > MAX_WRITE {
             return Err("单次发送超过 1MB".into());
         }
-        let mut slots = self.slots();
-        self.reap(&mut slots);
-        let Some(capture) = slots.capture.as_ref().filter(|capture| capture.running()) else {
-            return Err("串口未打开".into());
+        let (reaped, result) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let res = match slots.capture.as_ref().filter(|capture| capture.running()) {
+                None => Err("串口未打开".into()),
+                Some(capture) if expected.is_some_and(|id| id != capture.session_id) => {
+                    Err("串口会话已切换，数据未发送".into())
+                }
+                Some(capture) => {
+                    let req = WriteReq {
+                        data: data.to_vec(),
+                        source: clip_source(source),
+                    };
+                    match capture.write_tx.try_send(req) {
+                        Ok(()) => {
+                            capture.wake.notify();
+                            Ok(data.len())
+                        }
+                        Err(TrySendError::Full(_)) => Err("发送队列已满，稍后再试".into()),
+                        Err(TrySendError::Disconnected(_)) => Err("串口线程已退出".into()),
+                    }
+                }
+            };
+            (reaped, res)
         };
-        if expected.is_some_and(|id| id != capture.session_id) {
-            return Err("串口会话已切换，数据未发送".into());
+        if let Some(capture) = reaped {
+            capture.detach_db();
         }
-        let req = WriteReq {
-            data: data.to_vec(),
-            source: clip_source(source),
-        };
-        match capture.write_tx.try_send(req) {
-            Ok(()) => {
-                capture.wake.notify();
-                Ok(data.len())
-            }
-            Err(TrySendError::Full(_)) => Err("发送队列已满，稍后再试".into()),
-            Err(TrySendError::Disconnected(_)) => Err("串口线程已退出".into()),
-        }
+        result
     }
 
     pub fn status(&self) -> anyhow::Result<Status> {
-        let (active, error) = {
+        let (reaped, active, error) = {
             let mut slots = self.slots();
-            self.reap(&mut slots);
+            let reaped = self.reap(&mut slots);
             let active = slots
                 .capture
                 .as_ref()
                 .filter(|capture| capture.running())
                 .map(|capture| (capture.session_id, Arc::clone(&capture.stats)));
-            (active, slots.last_error.clone())
+            (reaped, active, slots.last_error.clone())
         };
+        if let Some(capture) = reaped {
+            capture.detach_db();
+        }
         let latest_id = self.inner.db.latest_id()?;
         let Some((session_id, stats)) = active else {
             return Ok(Status {
@@ -277,31 +321,45 @@ impl App {
     }
 
     pub fn active_device(&self) -> Option<String> {
-        let mut slots = self.slots();
-        self.reap(&mut slots);
-        slots
-            .capture
-            .as_ref()
-            .filter(|capture| capture.running())
-            .map(|capture| capture.device.clone())
+        let (reaped, device) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let device = slots
+                .capture
+                .as_ref()
+                .filter(|capture| capture.running())
+                .map(|capture| capture.device.clone());
+            (reaped, device)
+        };
+        if let Some(capture) = reaped {
+            capture.detach_db();
+        }
+        device
     }
 
     pub(in crate::app) fn active_capture(&self) -> (Option<i64>, Option<Arc<Stats>>) {
-        let mut slots = self.slots();
-        self.reap(&mut slots);
-        match slots.capture.as_ref().filter(|capture| capture.running()) {
-            Some(capture) => (Some(capture.session_id), Some(Arc::clone(&capture.stats))),
-            None => (None, None),
+        let (reaped, active) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let active = match slots.capture.as_ref().filter(|capture| capture.running()) {
+                Some(capture) => (Some(capture.session_id), Some(Arc::clone(&capture.stats))),
+                None => (None, None),
+            };
+            (reaped, active)
+        };
+        if let Some(capture) = reaped {
+            capture.detach_db();
         }
+        active
     }
 
-    pub(in crate::app) fn reap(&self, slots: &mut Slots) {
+    pub(in crate::app) fn reap(&self, slots: &mut Slots) -> Option<Capture> {
         let finished = slots
             .capture
             .as_ref()
             .is_some_and(|capture| !capture.running());
         if !finished {
-            return;
+            return None;
         }
         if let Some(err) = slots
             .capture
@@ -310,7 +368,7 @@ impl App {
         {
             slots.last_error = Some(err);
         }
-        slots.capture.take();
+        slots.capture.take()
     }
 
     pub(in crate::app) fn slots(&self) -> MutexGuard<'_, Slots> {
