@@ -87,17 +87,17 @@ cargo test --locked com_pair_roundtrip -- --ignored
 
 ```text
 src/
-  app.rs       会话与串口开关
+  app/         会话开关；backlog.rs 组装网页重连时的最近一段
   capture.rs   两个平台共用的采集、入库、广播与会话收尾
   serial.rs    串口配置；serial/unix.rs、serial/windows.rs 实现读取与唤醒
-  db.rs        SQLite 读写、分页查询、磁盘淘汰
-  http.rs      HTTP API、WebSocket、静态文件
+  db/          SQLite：schema、写入、按会话/设备查询、磁盘淘汰
+  http/        HTTP API、LLM 接口、WebSocket、静态文件
   linebuf.rs   把字节流切成文本行
   bus.rs       实时事件广播
   hotplug.rs   串口热插拔扫描
   ports.rs     串口枚举
   config.rs    串口参数与校验
-web/           网页（xterm.js 已放在 vendor/）
+web/           网页；js/ 按状态、连接、视图、翻页、串口控件拆分
 tests/e2e/     PTY + Chromium 端到端测试
 ```
 
