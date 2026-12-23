@@ -287,6 +287,21 @@ def run():
         assert termrows() == seq(final - 199, final + 1300)
         print("PASS: byte-page boundary inside a serial line replays without loss or overlap")
 
+        # Typing on a history page must resume the live tail, not the last line of that page.
+        latest = termrows()[-1]
+        until("!pageFirstBtn.disabled")
+        js("document.getElementById('page-first').click()")
+        until("state.pageMode && !state.loadingHistory && !state.rendering")
+        history_rows = termrows()
+        assert history_rows and history_rows[-1] < latest
+        js("term.scrollToTop()")
+        assert js("term.buffer.active.viewportY") == 0
+        js("term.focus(); term.paste('Z')")
+        until("!state.pageMode && !state.awaitingBacklog && !state.rendering && !state.paused")
+        assert termrows()[-1] >= latest
+        assert js("term.buffer.active.viewportY === term.buffer.active.baseY")
+        print("PASS: typing in a history page returns to the live tail")
+
 
 if __name__ == "__main__":
     run()

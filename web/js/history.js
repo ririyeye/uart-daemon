@@ -74,7 +74,10 @@ async function loadPage(kind, gen, manual) {
     if (gen === state.generation) showToast(`${err}，可上翻重试`);
     return false;
   } finally {
-    if (gen === state.generation) state.loadingHistory = false;
+    if (gen === state.generation) {
+      state.loadingHistory = false;
+      syncPager();
+    }
   }
 }
 

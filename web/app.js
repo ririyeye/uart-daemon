@@ -40,12 +40,14 @@ hexEl.addEventListener("wheel", (event) => {
 term.onData((data) => {
   if (!canSend() || !data) return;
   send({ t: "write_text", text: data, session_id: state.liveSessionId });
+  resumeLiveView();
 });
 term.onBinary((data) => {
   if (!canSend() || !data) return;
   const bytes = new Uint8Array(data.length);
   for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
   send({ t: "write_b64", b64: b64FromBytes(bytes), session_id: state.liveSessionId });
+  resumeLiveView();
 });
 
 document.querySelectorAll(".modes button").forEach((button) => {

@@ -153,6 +153,13 @@ function syncPager() {
   else pageInfo.textContent = `最新窗口 · 第 ${page}–${pages} 页 · 共 ${total} 行 · ${span}`;
 }
 
+function resumeLiveView() {
+  if (!state.booted || state.awaitingBacklog) return;
+  if (!state.pageMode && !state.paused) return;
+  state.scope = "";
+  subscribe(state.target);
+}
+
 async function goPage(action, page, view) {
   if (state.awaitingBacklog || state.loadingHistory) return;
   if (action === "last") {

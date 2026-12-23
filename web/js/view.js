@@ -135,6 +135,8 @@ function renderStatus() {
   const sendOk = canSend();
   lineInput.disabled = !sendOk;
   sendBtn.disabled = !sendOk;
+  // History pages are a closed xterm buffer; typing must not land on that page's last line.
+  term.options.scrollOnUserInput = !state.pageMode && !state.paused;
   downloadBtn.disabled = state.awaitingBacklog || !state.viewedId;
   syncPortButton();
 }

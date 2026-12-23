@@ -37,11 +37,17 @@ function send(obj) {
   state.socket.send(JSON.stringify(obj));
 }
 
+function sameTarget(a, b) {
+  return !!a && !!b && a.t === b.t && a.session_id === b.session_id && a.device === b.device;
+}
+
 function subscribe(target) {
+  const keepLive = sameTarget(state.target, target);
   state.target = target;
   state.awaitingBacklog = true;
   state.generation++;
-  state.liveSessionId = null;
+  // Same-target reloads (回到最新) must keep sending; a target switch must not write the old session.
+  if (!keepLive) state.liveSessionId = null;
   state.loadingHistory = false;
   state.pageMode = false;
   send({ ...target, request_id: ++state.requestId, max_bytes: TAIL });

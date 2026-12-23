@@ -168,6 +168,7 @@ function sendLine() {
   const suffix = eolSel.value === "lf" ? "\n" : eolSel.value === "crlf" ? "\r\n" : "\r";
   send({ t: "write_text", text: lineInput.value + suffix, session_id: state.liveSessionId });
   lineInput.value = "";
+  resumeLiveView();
 }
 
 async function refreshPorts() {
