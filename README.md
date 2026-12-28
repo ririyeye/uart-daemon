@@ -2,7 +2,7 @@
 
 独占一块串口，把收到的字节按时间写进 SQLite，并提供一个网页终端。
 
-一个进程只碰一次串口：采集线程负责读/写，每批字节打上墙上时钟和单调时钟后入库，再广播给网页。网页只是这些字节的三种看法——终端、日志、Hex——不改变采集本身。
+一个进程只碰一次串口：采集线程负责读/写，每批字节打上墙上时钟和单调时钟后放入内存队列；写库线程微批入库后再广播给网页。网页只是这些字节的三种看法——终端、日志、Hex——不改变采集本身。
 
 ## 功能
 
@@ -89,7 +89,7 @@ cargo test --locked com_pair_roundtrip -- --ignored
 ```text
 src/
   app/         会话开关；backlog.rs 组装网页重连时的最近一段
-  capture.rs   两个平台共用的采集、入库、广播与会话收尾
+  capture.rs   串口 I/O 线程、内存队列、写库线程与微批入库
   serial.rs    串口配置；serial/unix.rs、serial/windows.rs 实现读取与唤醒
   db/          SQLite：schema、写入、按会话/设备查询、磁盘淘汰
   http/        HTTP API、LLM 接口、WebSocket、静态文件
