@@ -22,7 +22,12 @@ pub(in crate::http) async fn llm_help() -> Json<Value> {
             {"method": "POST", "path": "/api/llm/stop", "use": "关闭串口，停止记录"},
             {"method": "POST", "path": "/api/llm/send", "body": {"command": "ll", "wait_ms": 800, "n": 40}, "use": "发送一条命令。默认补 CR，等一小段时间后把新出现的行一起返回"},
             {"method": "GET", "path": "/api/llm/lines?n=50", "use": "这块串口最新的 n 行文本"},
-            {"method": "GET", "path": "/api/llm/history?n=50&before_id=123", "use": "按写入顺序往前翻。before_id 用上一页最小的 id，省略则从最新开始"}
+            {"method": "GET", "path": "/api/llm/history?n=50&before_id=123", "use": "按写入顺序往前翻。before_id 用上一页最小的 id，省略则从最新开始"},
+            {"method": "GET", "path": "/api/reg/sessions", "use": "列出基带寄存器 FSM 追踪会话"},
+            {"method": "GET", "path": "/api/reg/frames?session_id=1&limit=100", "use": "按时间/状态/脏页筛选寄存器追踪帧元数据"},
+            {"method": "GET", "path": "/api/reg/snapshot?ts_wall_ns=...&page=8", "use": "还原任意帧或时刻的完整 16 页（或单页）基带寄存器值"},
+            {"method": "GET", "path": "/api/reg/diff?from_frame_id=1&to_frame_id=10", "use": "对比两个帧/时刻还原后的全部寄存器差异"},
+            {"method": "GET", "path": "/api/reg/history?addr=0xE6C", "use": "追踪单个寄存器在时间线上的变化曲线"}
         ]
     }))
 }

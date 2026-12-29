@@ -346,7 +346,7 @@ fn existing_database_starts_reclaiming_free_pages() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let has_idx: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_lines_start_chunk'",
@@ -355,6 +355,14 @@ fn existing_database_starts_reclaiming_free_pages() {
         )
         .unwrap();
     assert_eq!(has_idx, 1);
+    let has_reg_tbl: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reg_frames'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_reg_tbl, 1);
 }
 
 #[test]
@@ -553,4 +561,259 @@ fn open_max_uses_the_requested_cap() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(super::prune::sidecar(&path, "-wal"));
     let _ = std::fs::remove_file(super::prune::sidecar(&path, "-shm"));
+}
+
+fn encode_reg_keyframe(
+    seq: u32,
+    ts_bb_us: u64,
+    fsm_user: u8,
+    fsm_dir: u8,
+    words: &[u32; REG_TOTAL_WORDS],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(REG_TRACE_HDR_LEN + REG_TOTAL_WORDS * 4);
+    out.extend_from_slice(&REG_TRACE_MAGIC.to_le_bytes());
+    out.push(REG_TRACE_VERSION);
+    out.push(REG_TRACE_FLAG_KEYFRAME);
+    out.push(fsm_user);
+    out.push(fsm_dir);
+    out.extend_from_slice(&ts_bb_us.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // page_mask
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // dirty_page_mask
+    out.extend_from_slice(&(REG_TOTAL_WORDS as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // drop_cnt
+    out.extend_from_slice(&((REG_TOTAL_WORDS * 4) as u32).to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn encode_reg_delta(
+    seq: u32,
+    ts_bb_us: u64,
+    fsm_user: u8,
+    fsm_dir: u8,
+    changes: &[(u16, u32)],
+) -> Vec<u8> {
+    let mut dirty_mask = 0u16;
+    for &(idx, _) in changes {
+        dirty_mask |= 1u16 << (idx as usize / REG_WORDS_PER_PAGE);
+    }
+    let payload_len = (changes.len() * 6) as u32;
+    let mut out = Vec::with_capacity(REG_TRACE_HDR_LEN + payload_len as usize);
+    out.extend_from_slice(&REG_TRACE_MAGIC.to_le_bytes());
+    out.push(REG_TRACE_VERSION);
+    out.push(REG_TRACE_FLAG_TRSWT);
+    out.push(fsm_user);
+    out.push(fsm_dir);
+    out.extend_from_slice(&ts_bb_us.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    out.extend_from_slice(&dirty_mask.to_le_bytes());
+    out.extend_from_slice(&(changes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    for &(idx, val) in changes {
+        out.extend_from_slice(&idx.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn reg_trace_ingest_reconstruct_diff_and_history() {
+    let tmp = temp_db();
+    let sess = tmp
+        .db
+        .insert_reg_session(
+            &RegSessionInput {
+                device_mac: "66000000".into(),
+                device_path: "usb:0".into(),
+                role: "ap".into(),
+                page_mask: 0xFFFF,
+            },
+            stamp(1_000_000_000),
+        )
+        .unwrap();
+
+    let mut base = [0u32; REG_TOTAL_WORDS];
+    for (i, slot) in base.iter_mut().enumerate() {
+        *slot = 0x1000_0000 + i as u32;
+    }
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&encode_reg_keyframe(0, 10_000, 1, 2, &base));
+    // page 8 offset 0x00 -> word_idx 512 (0x800), page 14 offset 0x6C -> word_idx 923 (0xE6C)
+    batch.extend_from_slice(&encode_reg_delta(
+        1,
+        11_000,
+        2,
+        3,
+        &[(512, 0xDEAD_BEEF), (923, 0x0012_0000)],
+    ));
+    batch.extend_from_slice(&encode_reg_delta(
+        2,
+        12_500,
+        0,
+        1,
+        &[(923, 0x0023_0000), (1023, 0xCAFE_BABE)],
+    ));
+
+    let res = tmp
+        .db
+        .ingest_reg_batch(sess.id, &batch, stamp(2_000_000_000))
+        .unwrap();
+    assert_eq!(res.inserted, 3);
+    assert_eq!(res.keyframes, 1);
+
+    let frames = tmp
+        .db
+        .query_reg_frames(&RegFrameFilter {
+            session_id: sess.id,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].keyframe_id, frames[0].id);
+    assert_eq!(frames[1].keyframe_id, frames[0].id);
+    assert_eq!(frames[2].keyframe_id, frames[0].id);
+    // 批内按 ts_bb_us 反推精确墙上时间：frame[2] 在 2_000_000_000, frame[0] 早 2500us
+    assert_eq!(frames[2].ts_wall_ns, 2_000_000_000);
+    assert_eq!(frames[1].ts_wall_ns, 2_000_000_000 - 1_500_000);
+    assert_eq!(frames[0].ts_wall_ns, 2_000_000_000 - 2_500_000);
+
+    // 还原第 2 帧快照
+    let snap = tmp
+        .db
+        .reconstruct_reg_snapshot(sess.id, RegSnapshotSelector::FrameId(frames[2].id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.replayed_frames, 3);
+    assert_eq!(snap.valid_page_mask, 0xFFFF);
+    assert_eq!(snap.words[0], 0x1000_0000);
+    assert_eq!(snap.words[512], 0xDEAD_BEEF);
+    assert_eq!(snap.words[923], 0x0023_0000);
+    assert_eq!(snap.words[1023], 0xCAFE_BABE);
+
+    // 按时间戳查询还原第 1 帧快照
+    let snap_t1 = tmp
+        .db
+        .reconstruct_reg_snapshot(
+            sess.id,
+            RegSnapshotSelector::WallNs(frames[1].ts_wall_ns + 500),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap_t1.frame.id, frames[1].id);
+    assert_eq!(snap_t1.words[923], 0x0012_0000);
+    assert_eq!(snap_t1.words[1023], 0x1000_0000 + 1023);
+
+    // 对比帧 0 和帧 2
+    let diff = tmp
+        .db
+        .diff_reg_snapshots(
+            sess.id,
+            RegSnapshotSelector::FrameId(frames[0].id),
+            RegSnapshotSelector::FrameId(frames[2].id),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(diff.entries.len(), 3);
+    assert_eq!(diff.entries[0].addr, BB_REG_BASE + 0x800);
+    assert_eq!(diff.entries[1].addr, BB_REG_BASE + 0xE6C);
+    assert_eq!(diff.entries[2].addr, BB_REG_BASE + 0xFFC);
+
+    // 追踪单寄存器 0xE6C (word_idx=923)
+    let hist = tmp
+        .db
+        .query_reg_history(sess.id, 923, None, None, 100)
+        .unwrap();
+    assert_eq!(hist.len(), 3);
+    assert_eq!(hist[0].value, 0x1000_0000 + 923);
+    assert_eq!(hist[1].value, 0x0012_0000);
+    assert_eq!(hist[2].value, 0x0023_0000);
+}
+
+#[test]
+fn reg_trace_pruning_keeps_keyframe_integrity_at_cap() {
+    let max_bytes = 256 * 1024;
+    let prune_bytes = 64 * 1024;
+    let tmp = temp_db_limited(max_bytes, prune_bytes);
+
+    let sess = tmp
+        .db
+        .insert_reg_session(
+            &RegSessionInput {
+                device_mac: "66000001".into(),
+                device_path: "usb:0".into(),
+                role: "dev".into(),
+                page_mask: 0xFFFF,
+            },
+            stamp(100),
+        )
+        .unwrap();
+
+    // 连续写入 90 组（每组 1 个 4KB Keyframe + 2 个 Delta），超过 256KB 上限触发自动淘汰
+    let mut seq = 0u32;
+    for round in 0u32..90 {
+        let mut words = [round; REG_TOTAL_WORDS];
+        words[512] = 0xAA00_0000 | round;
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&encode_reg_keyframe(
+            seq,
+            (round as u64) * 10_000,
+            0,
+            1,
+            &words,
+        ));
+        seq += 1;
+        batch.extend_from_slice(&encode_reg_delta(
+            seq,
+            (round as u64) * 10_000 + 1000,
+            1,
+            2,
+            &[(512, 0xBB00_0000 | round)],
+        ));
+        seq += 1;
+        batch.extend_from_slice(&encode_reg_delta(
+            seq,
+            (round as u64) * 10_000 + 2000,
+            2,
+            3,
+            &[(923, 0xCC00_0000 | round)],
+        ));
+        seq += 1;
+        tmp.db
+            .ingest_reg_batch(sess.id, &batch, stamp(10_000 + (round as i64) * 1000))
+            .unwrap();
+    }
+
+    // 确认最早一批已被淘汰，且剩下的最早一帧必定是 Keyframe（没有孤儿 Delta）
+    let remaining = tmp
+        .db
+        .query_reg_frames(&RegFrameFilter {
+            session_id: sess.id,
+            after_id: Some(0),
+            limit: 500,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!remaining.is_empty());
+    assert!(remaining[0].seq > 0, "旧寄存器帧应当已触发淘汰");
+    assert!(
+        remaining[0].is_keyframe,
+        "淘汰后幸存的最早帧必须是 Keyframe，不能留下孤儿 Delta"
+    );
+
+    // 最新帧必须能完整还原
+    let latest = tmp
+        .db
+        .reconstruct_reg_snapshot(sess.id, RegSnapshotSelector::Latest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.words[512], 0xBB00_0000 | 89);
+    assert_eq!(latest.words[923], 0xCC00_0000 | 89);
 }

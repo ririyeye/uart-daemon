@@ -6,10 +6,12 @@ mod json;
 mod llm;
 mod pages;
 mod query;
+mod reg;
 mod types;
 mod ws;
 
-use axum::routing::get;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, post};
 use axum::Router;
 
 use api::{
@@ -21,9 +23,15 @@ use pages::{
     css, fit_js, history_js, index, js, pager_js, ports_js, prefs_js, socket_js, state_js, view_js,
     xterm_css, xterm_js,
 };
+use reg::{
+    create_reg_session, end_reg_session, ingest_reg_frames, list_reg_sessions, query_reg_frames,
+    reg_diff, reg_history, reg_snapshot,
+};
 use ws::ws;
 
 use crate::app::App;
+
+const REG_INGEST_MAX_BODY: usize = 8 * 1024 * 1024;
 
 pub fn router(app: App) -> Router {
     Router::new()
@@ -46,17 +54,27 @@ pub fn router(app: App) -> Router {
             "/api/session",
             get(get_session).post(open_session).delete(close_session),
         )
-        .route("/api/write", axum::routing::post(write_bytes))
+        .route("/api/write", post(write_bytes))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/:id/log.txt", get(log_txt))
         .route("/api/chunks", get(chunks))
         .route("/api/lines", get(lines))
+        .route("/api/reg/sessions", get(list_reg_sessions).post(create_reg_session))
+        .route("/api/reg/sessions/:id/end", post(end_reg_session))
+        .route(
+            "/api/reg/sessions/:id/ingest",
+            post(ingest_reg_frames).layer(DefaultBodyLimit::max(REG_INGEST_MAX_BODY)),
+        )
+        .route("/api/reg/frames", get(query_reg_frames))
+        .route("/api/reg/snapshot", get(reg_snapshot))
+        .route("/api/reg/diff", get(reg_diff))
+        .route("/api/reg/history", get(reg_history))
         .route("/api/llm", get(llm_help))
         .route("/api/llm/status", get(llm_status))
         .route("/api/llm/ports", get(ports))
-        .route("/api/llm/start", axum::routing::post(llm_start))
-        .route("/api/llm/stop", axum::routing::post(llm_stop))
-        .route("/api/llm/send", axum::routing::post(llm_send))
+        .route("/api/llm/start", post(llm_start))
+        .route("/api/llm/stop", post(llm_stop))
+        .route("/api/llm/send", post(llm_send))
         .route("/api/llm/lines", get(llm_lines))
         .route("/api/llm/history", get(llm_history))
         .route("/ws", get(ws))

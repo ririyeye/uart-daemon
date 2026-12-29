@@ -343,3 +343,4 @@ async fn closing_a_stale_selection_conflicts_but_unconditional_close_is_idempote
 }
 
 mod llm;
+mod reg;

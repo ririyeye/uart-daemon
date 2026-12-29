@@ -78,6 +78,46 @@ CREATE TABLE IF NOT EXISTS saved_port (
     is_last         INTEGER NOT NULL DEFAULT 0,
     updated_wall_ns INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reg_sessions (
+    id              INTEGER PRIMARY KEY,
+    device_mac      TEXT    NOT NULL,
+    device_path     TEXT    NOT NULL DEFAULT '',
+    role            TEXT    NOT NULL DEFAULT '',
+    page_mask       INTEGER NOT NULL DEFAULT 65535,
+    started_wall_ns INTEGER NOT NULL,
+    started_mono_ns INTEGER NOT NULL,
+    ended_wall_ns   INTEGER,
+    ended_mono_ns   INTEGER,
+    frame_count     INTEGER NOT NULL DEFAULT 0,
+    keyframe_count  INTEGER NOT NULL DEFAULT 0,
+    drop_count      INTEGER NOT NULL DEFAULT 0,
+    payload_bytes   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reg_sessions_device ON reg_sessions(device_mac, id);
+
+CREATE TABLE IF NOT EXISTS reg_frames (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL REFERENCES reg_sessions(id),
+    seq             INTEGER NOT NULL,
+    ts_wall_ns      INTEGER NOT NULL,
+    ts_mono_ns      INTEGER NOT NULL,
+    ts_bb_us        INTEGER NOT NULL,
+    fsm_user        INTEGER NOT NULL,
+    fsm_dir         INTEGER NOT NULL,
+    flags           INTEGER NOT NULL,
+    is_keyframe     INTEGER NOT NULL CHECK (is_keyframe IN (0, 1)),
+    keyframe_id     INTEGER NOT NULL,
+    page_mask       INTEGER NOT NULL,
+    dirty_page_mask INTEGER NOT NULL,
+    changed_cnt     INTEGER NOT NULL,
+    drop_cnt        INTEGER NOT NULL DEFAULT 0,
+    payload         BLOB    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_session ON reg_frames(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_time ON reg_frames(session_id, ts_wall_ns);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_bb_ts ON reg_frames(session_id, ts_bb_us);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_kf ON reg_frames(session_id, keyframe_id, id);
 "#;
 
 const MIGRATE_V1_TO_V2: &str = "
@@ -100,11 +140,53 @@ const MIGRATE_V2_TO_V3: &str = "
 CREATE INDEX IF NOT EXISTS idx_lines_start_chunk ON lines(start_chunk_id);
 ";
 
+const MIGRATE_V3_TO_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS reg_sessions (
+    id              INTEGER PRIMARY KEY,
+    device_mac      TEXT    NOT NULL,
+    device_path     TEXT    NOT NULL DEFAULT '',
+    role            TEXT    NOT NULL DEFAULT '',
+    page_mask       INTEGER NOT NULL DEFAULT 65535,
+    started_wall_ns INTEGER NOT NULL,
+    started_mono_ns INTEGER NOT NULL,
+    ended_wall_ns   INTEGER,
+    ended_mono_ns   INTEGER,
+    frame_count     INTEGER NOT NULL DEFAULT 0,
+    keyframe_count  INTEGER NOT NULL DEFAULT 0,
+    drop_count      INTEGER NOT NULL DEFAULT 0,
+    payload_bytes   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reg_sessions_device ON reg_sessions(device_mac, id);
+
+CREATE TABLE IF NOT EXISTS reg_frames (
+    id              INTEGER PRIMARY KEY,
+    session_id      INTEGER NOT NULL REFERENCES reg_sessions(id),
+    seq             INTEGER NOT NULL,
+    ts_wall_ns      INTEGER NOT NULL,
+    ts_mono_ns      INTEGER NOT NULL,
+    ts_bb_us        INTEGER NOT NULL,
+    fsm_user        INTEGER NOT NULL,
+    fsm_dir         INTEGER NOT NULL,
+    flags           INTEGER NOT NULL,
+    is_keyframe     INTEGER NOT NULL CHECK (is_keyframe IN (0, 1)),
+    keyframe_id     INTEGER NOT NULL,
+    page_mask       INTEGER NOT NULL,
+    dirty_page_mask INTEGER NOT NULL,
+    changed_cnt     INTEGER NOT NULL,
+    drop_cnt        INTEGER NOT NULL DEFAULT 0,
+    payload         BLOB    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_session ON reg_frames(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_time ON reg_frames(session_id, ts_wall_ns);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_bb_ts ON reg_frames(session_id, ts_bb_us);
+CREATE INDEX IF NOT EXISTS idx_reg_frames_kf ON reg_frames(session_id, keyframe_id, id);
+"#;
+
 pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<()> {
     match version {
         0 => {
             conn.execute_batch(SCHEMA).context("创建数据库表失败")?;
-            conn.execute_batch("PRAGMA user_version = 3")
+            conn.execute_batch("PRAGMA user_version = 4")
                 .context("写入数据库版本失败")?;
         }
         1 => {
@@ -112,16 +194,26 @@ pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<
                 .context("升级到版本 2 失败")?;
             conn.execute_batch(MIGRATE_V2_TO_V3)
                 .context("升级到版本 3 失败")?;
-            conn.execute_batch("PRAGMA user_version = 3")
+            conn.execute_batch(MIGRATE_V3_TO_V4)
+                .context("升级到版本 4 失败")?;
+            conn.execute_batch("PRAGMA user_version = 4")
                 .context("写入数据库版本失败")?;
         }
         2 => {
             conn.execute_batch(MIGRATE_V2_TO_V3)
                 .context("升级到版本 3 失败")?;
-            conn.execute_batch("PRAGMA user_version = 3")
+            conn.execute_batch(MIGRATE_V3_TO_V4)
+                .context("升级到版本 4 失败")?;
+            conn.execute_batch("PRAGMA user_version = 4")
                 .context("写入数据库版本失败")?;
         }
-        3 => {}
+        3 => {
+            conn.execute_batch(MIGRATE_V3_TO_V4)
+                .context("升级到版本 4 失败")?;
+            conn.execute_batch("PRAGMA user_version = 4")
+                .context("写入数据库版本失败")?;
+        }
+        4 => {}
         other => anyhow::bail!("数据库版本 {other} 与当前程序不兼容"),
     }
     Ok(())

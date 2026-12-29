@@ -13,6 +13,7 @@ mod history;
 mod map;
 mod prune;
 mod query;
+mod reg;
 mod saved;
 mod schema;
 mod types;
@@ -33,6 +34,14 @@ pub use types::{
     clamp_tail_bytes, prune_bytes_for, reconstruct_line, ChunkRow, ChunkWindow, Committed,
     HistoryPage, LineRow, SavedPort, SeekPage, SessionRow, DEFAULT_TAIL_BYTES, HISTORY_LINES,
     MAX_DB_BYTES, MAX_TAIL_BYTES, PRUNE_BYTES, TAIL_LINES,
+};
+#[allow(unused_imports)]
+pub use reg::{
+    parse_reg_batch, RegDiffEntry, RegDiffResult, RegFrameFilter, RegFrameRow, RegHistoryPoint,
+    RegIngestResult, RegSessionInput, RegSessionRow, RegSnapshot, RegSnapshotSelector,
+    BB_REG_BASE, REG_PAGE_NUM, REG_TOTAL_WORDS, REG_TRACE_FLAG_KEYFRAME, REG_TRACE_FLAG_OVERFLOW,
+    REG_TRACE_FLAG_TRSWT, REG_TRACE_HDR_LEN, REG_TRACE_MAGIC, REG_TRACE_VERSION,
+    REG_WORDS_PER_PAGE,
 };
 pub use write::PendingChunk;
 
