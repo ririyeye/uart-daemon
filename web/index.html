@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>串口采集</title>
   <link rel="stylesheet" href="/vendor/xterm.css">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=2">
 </head>
 <body>
   <div class="controls">
@@ -86,7 +86,7 @@
           <option value="latest">最近 / 当前</option>
         </select>
       </label>
-      <button id="port" class="primary" type="button" title="按当前参数打开串口">打开</button>
+      <button id="port" class="primary" type="button" title="按当前参数打开所选串口（不影响其他串口）">打开</button>
     </section>
 
     <section class="status">
@@ -95,6 +95,7 @@
       <span id="counters"></span>
       <span id="note"></span>
       <button id="latest-window" type="button" hidden>返回最新</button>
+      <div id="active-ports" class="active-ports" hidden></div>
       <span class="spacer"></span>
       <label class="check"><input id="show-tx" type="checkbox"> 终端显示发送</label>
       <button id="clear" type="button" title="只清终端画面，不删数据库">清屏</button>
@@ -148,13 +149,13 @@
 
   <script src="/vendor/xterm.min.js"></script>
   <script src="/vendor/addon-fit.min.js"></script>
-  <script src="/js/state.js"></script>
-  <script src="/js/prefs.js"></script>
-  <script src="/js/socket.js"></script>
-  <script src="/js/view.js"></script>
-  <script src="/js/pager.js"></script>
-  <script src="/js/history.js"></script>
-  <script src="/js/ports.js"></script>
-  <script src="/app.js"></script>
+  <script src="/js/state.js?v=2"></script>
+  <script src="/js/prefs.js?v=2"></script>
+  <script src="/js/socket.js?v=2"></script>
+  <script src="/js/view.js?v=2"></script>
+  <script src="/js/pager.js?v=2"></script>
+  <script src="/js/history.js?v=2"></script>
+  <script src="/js/ports.js?v=2"></script>
+  <script src="/app.js?v=2"></script>
 </body>
 </html>

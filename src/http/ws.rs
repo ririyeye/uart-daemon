@@ -38,7 +38,8 @@ pub(in crate::http) async fn handle_socket(mut socket: WebSocket, app: App) {
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
-                        if let Err(message) = app.write(&data, "web") {
+                        let target_session = sub.as_ref().and_then(|current| current.session_id);
+                        if let Err(message) = app.write_if_current(&data, "web", target_session) {
                             if socket.send(Message::Text(error_text(&message))).await.is_err() {
                                 break;
                             }
@@ -173,7 +174,9 @@ pub(in crate::http) async fn handle_text(
         }
         "write_text" => {
             let data = msg.text.unwrap_or_default().into_bytes();
-            if let Err(message) = app.write_if_current(&data, "web", msg.session_id) {
+            if let Err(message) =
+                app.write_target(&data, "web", msg.session_id, msg.device.as_deref())
+            {
                 socket
                     .send(Message::Text(error_text(&message)))
                     .await
@@ -182,7 +185,9 @@ pub(in crate::http) async fn handle_text(
         }
         "write_b64" => match decode_b64(msg.b64.as_deref().unwrap_or("")) {
             Ok(data) => {
-                if let Err(message) = app.write_if_current(&data, "web", msg.session_id) {
+                if let Err(message) =
+                    app.write_target(&data, "web", msg.session_id, msg.device.as_deref())
+                {
                     socket
                         .send(Message::Text(error_text(&message)))
                         .await

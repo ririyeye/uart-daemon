@@ -5,14 +5,16 @@ use crate::db::{clamp_tail_bytes, TAIL_LINES};
 
 impl App {
     pub fn load_backlog(&self, target: BacklogTarget, max_bytes: usize) -> anyhow::Result<Backlog> {
-        match target {
-            BacklogTarget::Session(id) => self.load_session_backlog(id, max_bytes),
-            BacklogTarget::Device(device) => self.load_device_backlog(&device, max_bytes),
+        let mut backlog = match target {
+            BacklogTarget::Session(id) => self.load_session_backlog(id, max_bytes)?,
+            BacklogTarget::Device(device) => self.load_device_backlog(&device, max_bytes)?,
             BacklogTarget::Latest => match self.latest_device()? {
-                Some(device) => self.load_device_backlog(&device, max_bytes),
-                None => Ok(self.empty_backlog(self.active_capture().0)),
+                Some(device) => self.load_device_backlog(&device, max_bytes)?,
+                None => self.empty_backlog(None),
             },
-        }
+        };
+        backlog.active_sessions = self.snapshot_active_sessions()?;
+        Ok(backlog)
     }
 
     fn latest_device(&self) -> anyhow::Result<Option<String>> {
@@ -31,14 +33,12 @@ impl App {
     }
 
     fn load_device_backlog(&self, device: &str, max_bytes: usize) -> anyhow::Result<Backlog> {
-        let (active_id, stats) = self.active_capture();
+        let (active_id, stats) = self.active_capture_for_device(device);
         let active_session = match active_id {
             Some(id) => self.inner.db.session(id)?,
             None => None,
         };
-        let live = active_session
-            .as_ref()
-            .is_some_and(|row| crate::ports::same_device(&row.device, device));
+        let live = active_session.is_some();
         let session = if live {
             active_session.clone()
         } else {
@@ -101,7 +101,8 @@ impl App {
         };
         Ok(Backlog {
             session,
-            active_session_id: active_id,
+            active_session_id: active_id.filter(|_| live),
+            active_sessions: Vec::new(),
             device: Some(device.to_string()),
             show_marker: live,
             history_lines: history.lines,
@@ -118,7 +119,7 @@ impl App {
     }
 
     fn load_session_backlog(&self, session_id: i64, max_bytes: usize) -> anyhow::Result<Backlog> {
-        let (active_id, stats) = self.active_capture();
+        let stats = self.active_capture_for_session(session_id);
         let Some(session) = self.inner.db.session(session_id)? else {
             anyhow::bail!("会话 {session_id} 不存在");
         };
@@ -130,13 +131,9 @@ impl App {
             .inner
             .db
             .session_lines_before(session_id, None, TAIL_LINES)?;
-        let live = active_id == Some(session_id);
-        let (rx_bytes, tx_bytes, last_rx_wall_ns) = if live {
-            stats.map(|item| item.snapshot()).unwrap_or((
-                session.rx_bytes.max(0) as u64,
-                session.tx_bytes.max(0) as u64,
-                None,
-            ))
+        let live = stats.is_some();
+        let (rx_bytes, tx_bytes, last_rx_wall_ns) = if let Some(stats) = stats {
+            stats.snapshot()
         } else {
             (
                 session.rx_bytes.max(0) as u64,
@@ -150,7 +147,8 @@ impl App {
             history_lines: Vec::new(),
             history_has_more: false,
             session: Some(session),
-            active_session_id: active_id,
+            active_session_id: live.then_some(session_id),
+            active_sessions: Vec::new(),
             chunks: window.chunks,
             lines_have_more: lines.has_more,
             lines: lines.lines,
@@ -166,6 +164,7 @@ impl App {
         Backlog {
             session: None,
             active_session_id: active_id,
+            active_sessions: Vec::new(),
             device: None,
             show_marker: false,
             history_lines: Vec::new(),

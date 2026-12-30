@@ -113,16 +113,21 @@ function renderStatus() {
   const deviceView = state.target.t === "subscribe_device";
   const selected = selectedSession();
   const viewing = !deviceView || sessionMatches(state.viewed, deviceSel.value) ? state.viewed : null;
-  const live = deviceView ? selected : viewing?.id === state.activeSession?.id ? state.activeSession : null;
+  const live = deviceView ? selected : activeSessionById(viewing?.id);
+  const activeCount = state.activeSessions.length;
   dot.className = "dot" + (state.error && !live ? " err" : live ? " on" : "");
   if (!state.connected) statusText.textContent = "与 daemon 断开，正在重连…";
   else if (!state.booted) statusText.textContent = "正在载入…";
   else if (live) {
-    statusText.textContent = `记录中 · ${live.device} @ ${live.baud} ${live.frame} · 会话 #${live.id}`;
+    statusText.textContent = `记录中 · ${live.device} @ ${live.baud} ${live.frame} · 会话 #${live.id}` +
+      (activeCount > 1 ? ` · 共 ${activeCount} 路采集中` : "");
   } else if (deviceView && deviceSel.value) {
-    statusText.textContent = `${deviceSel.value} 未打开` + (viewing ? ` · 历史会话 #${viewing.id} · 只读` : "");
+    statusText.textContent = `${deviceSel.value} 未打开` +
+      (viewing ? ` · 历史会话 #${viewing.id} · 只读` : "") +
+      (activeCount > 0 ? ` · 另有 ${activeCount} 路采集中` : "");
   } else if (viewing) {
-    statusText.textContent = `历史会话 #${viewing.id} · ${viewing.device} @ ${viewing.baud} ${viewing.frame} · 只读`;
+    statusText.textContent = `历史会话 #${viewing.id} · ${viewing.device} @ ${viewing.baud} ${viewing.frame} · 只读` +
+      (selected ? ` · 该串口当前采集中 (#${selected.id})` : "");
   } else statusText.textContent = "还没有记录";
 
   const rx = (live || viewing)?.rx_bytes || 0;
@@ -139,6 +144,7 @@ function renderStatus() {
   term.options.scrollOnUserInput = !state.pageMode && !state.paused;
   downloadBtn.disabled = state.awaitingBacklog || !state.viewedId;
   syncPortButton();
+  renderActivePorts();
 }
 
 function canSend() {

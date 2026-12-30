@@ -206,8 +206,8 @@ impl Db {
         tx.execute("UPDATE saved_port SET is_last = 0 WHERE is_last != 0", [])?;
         tx.execute(
             "INSERT INTO saved_port (
-                device, baud, data_bits, parity, stop_bits, flow, dtr, rts, is_last, updated_wall_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
+                device, baud, data_bits, parity, stop_bits, flow, dtr, rts, is_last, active, updated_wall_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9)
              ON CONFLICT(device) DO UPDATE SET
                 baud = excluded.baud,
                 data_bits = excluded.data_bits,
@@ -217,6 +217,7 @@ impl Db {
                 dtr = excluded.dtr,
                 rts = excluded.rts,
                 is_last = 1,
+                active = 1,
                 updated_wall_ns = excluded.updated_wall_ns",
             params![
                 cfg.device,
@@ -231,6 +232,32 @@ impl Db {
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_port_closed(&self, device: &str) -> anyhow::Result<()> {
+        let mut conn = self.writer();
+        let active_devices: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT device FROM saved_port WHERE active != 0")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let tx = conn.transaction()?;
+        for saved in active_devices {
+            if crate::ports::same_device(&saved, device) {
+                tx.execute(
+                    "UPDATE saved_port SET active = 0 WHERE device = ?1",
+                    params![saved],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_all_ports_closed(&self) -> anyhow::Result<()> {
+        self.writer()
+            .execute("UPDATE saved_port SET active = 0 WHERE active != 0", [])?;
         Ok(())
     }
 }

@@ -80,10 +80,24 @@ pub(in crate::http) fn backlog_json(backlog: &Backlog) -> Value {
             backlog.last_rx_wall_ns,
         )
     });
+    let active_sessions: Vec<Value> = backlog
+        .active_sessions
+        .iter()
+        .map(|item| {
+            session_json(
+                &item.session,
+                true,
+                item.rx_bytes,
+                item.tx_bytes,
+                item.last_rx_wall_ns,
+            )
+        })
+        .collect();
     json!({
         "t": "backlog",
         "reset": true,
         "active_session_id": backlog.active_session_id,
+        "active_sessions": active_sessions,
         "device": backlog.device,
         "show_marker": backlog.show_marker,
         "history_has_more": backlog.history_has_more,

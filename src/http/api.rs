@@ -1,5 +1,7 @@
 //! 网页用的 REST 接口。
 
+use std::collections::HashMap;
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
@@ -10,7 +12,9 @@ use serde_json::{json, Value};
 use super::error::{blocking, ApiError};
 use super::json::session_json;
 use super::query::{load_chunks, load_lines, render_log};
-use super::types::{ChunkQuery, CloseQuery, LimitQuery, LineQuery, OpenBody, WriteBody};
+use super::types::{
+    ChunkQuery, CloseQuery, LimitQuery, LineQuery, OpenBody, SessionQuery, WriteBody,
+};
 use crate::app::App;
 use crate::db::SavedPort;
 use crate::ports::{normalize_device, same_device, PortInfo};
@@ -25,44 +29,49 @@ pub(in crate::http) async fn health() -> Json<Value> {
 pub(in crate::http) async fn ports(State(app): State<App>) -> Result<Json<Value>, ApiError> {
     blocking(move || {
         let listed = crate::ports::list_ports();
-        let active = app.active_device();
+        let active = app.active_devices();
         let saved = app.db().list_saved_ports().unwrap_or_default();
-        Ok(Json(port_list(listed, active.as_deref(), &saved)))
+        Ok(Json(port_list(listed, &active, &saved)))
     })
     .await
 }
 
 pub(in crate::http) fn port_list(
     mut listed: Vec<PortInfo>,
-    active: Option<&str>,
+    active: &[String],
     saved: &[SavedPort],
 ) -> Value {
-    if let Some(device) = active {
+    let mut active_paths: Vec<String> = Vec::with_capacity(active.len());
+    for device in active {
         let real = crate::ports::resolved_device(device);
-        if let Some(port) = listed
-            .iter_mut()
-            .find(|port| port.path == real || port.path == device)
-        {
+        if let Some(port) = listed.iter_mut().find(|port| {
+            port.path == real || port.path == *device || same_device(&port.path, device)
+        }) {
             port.label = format!("{}  · 使用中", port.name);
+            active_paths.push(port.path.clone());
         } else {
+            let norm = normalize_device(device);
             let name = crate::ports::display_name(device);
             listed.insert(
                 0,
                 PortInfo {
                     name: name.clone(),
-                    path: normalize_device(device),
+                    path: norm.clone(),
                     label: format!("{name}  · 当前"),
                 },
             );
+            active_paths.push(norm);
         }
     }
     json!({
         "ok": true,
         "ports": listed.into_iter().map(|port| {
+            let is_active = active_paths.iter().any(|path| same_device(path, &port.path));
             let mut item = json!({
                 "name": port.name,
                 "path": port.path,
                 "label": port.label,
+                "active": is_active,
             });
             if let Some(row) = saved.iter().find(|row| same_device(&row.device, &port.path)) {
                 item["baud"] = json!(row.baud);
@@ -78,27 +87,78 @@ pub(in crate::http) fn port_list(
     })
 }
 
-pub(in crate::http) async fn get_session(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+pub(in crate::http) async fn get_session(
+    State(app): State<App>,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<Value>, ApiError> {
     let app2 = app.clone();
     let status = blocking(move || {
         app2.status()
             .map_err(|err| ApiError::internal(err.to_string()))
     })
     .await?;
-    let session = status.session.as_ref().map(|row| {
+    let sessions: Vec<Value> = status
+        .sessions
+        .iter()
+        .map(|item| {
+            session_json(
+                &item.session,
+                true,
+                item.rx_bytes,
+                item.tx_bytes,
+                item.last_rx_wall_ns,
+            )
+        })
+        .collect();
+    let device_filter = query
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_device);
+    let selected = if let Some(id) = query.session_id {
+        status.sessions.iter().find(|item| item.session.id == id)
+    } else if let Some(ref dev) = device_filter {
+        status
+            .sessions
+            .iter()
+            .rev()
+            .find(|item| same_device(&item.session.device, dev))
+    } else {
+        status.sessions.last()
+    };
+    let session = selected.map(|item| {
         session_json(
-            row,
+            &item.session,
             true,
-            status.rx_bytes,
-            status.tx_bytes,
-            status.last_rx_wall_ns,
+            item.rx_bytes,
+            item.tx_bytes,
+            item.last_rx_wall_ns,
         )
     });
+    let active = selected.is_some();
+    let error = if let Some(ref dev) = device_filter {
+        status
+            .errors
+            .iter()
+            .rev()
+            .find(|(d, _)| same_device(d, dev))
+            .map(|(_, message)| message.clone())
+    } else {
+        status.error.clone()
+    };
+    let errors: serde_json::Map<String, Value> = status
+        .errors
+        .into_iter()
+        .map(|(dev, msg)| (dev, Value::String(msg)))
+        .collect();
     Ok(Json(json!({
         "ok": true,
-        "active": status.active,
-        "error": status.error,
+        "active": active,
+        "error": error,
+        "errors": errors,
         "session": session,
+        "sessions": sessions,
         "latest_id": status.latest_id,
     })))
 }
@@ -122,7 +182,7 @@ pub(in crate::http) async fn close_session(
 ) -> Result<Json<Value>, ApiError> {
     let app2 = app.clone();
     blocking(move || {
-        app2.close_if_current(query.session_id)
+        app2.close_target(query.session_id, query.device.as_deref())
             .map_err(ApiError::conflict)
     })
     .await?;
@@ -135,13 +195,15 @@ pub(in crate::http) async fn write_bytes(
 ) -> Result<Json<Value>, ApiError> {
     let data = body.decode()?;
     let source = body.source.unwrap_or_else(|| "api".into());
-    let bytes = app.write(&data, &source).map_err(|message| {
-        if message.contains("未打开") {
-            ApiError::conflict(message)
-        } else {
-            ApiError::bad(message)
-        }
-    })?;
+    let bytes = app
+        .write_target(&data, &source, body.session_id, body.device.as_deref())
+        .map_err(|message| {
+            if message.contains("未打开") {
+                ApiError::conflict(message)
+            } else {
+                ApiError::bad(message)
+            }
+        })?;
     Ok(Json(json!({"ok": true, "bytes": bytes})))
 }
 
@@ -151,7 +213,7 @@ pub(in crate::http) async fn sessions(
 ) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let app2 = app.clone();
-    let (active_id, rows) = blocking(move || {
+    let (active, rows) = blocking(move || {
         let status = app2
             .status()
             .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -159,19 +221,32 @@ pub(in crate::http) async fn sessions(
             .db()
             .list_sessions(limit)
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        Ok((status.session.map(|row| row.id), rows))
+        Ok((status.sessions, rows))
     })
     .await?;
+    let active_map: HashMap<i64, (u64, u64, Option<i64>)> = active
+        .into_iter()
+        .map(|item| {
+            (
+                item.session.id,
+                (item.rx_bytes, item.tx_bytes, item.last_rx_wall_ns),
+            )
+        })
+        .collect();
     let sessions = rows
         .iter()
         .map(|row| {
-            session_json(
-                row,
-                active_id == Some(row.id),
-                row.rx_bytes.max(0) as u64,
-                row.tx_bytes.max(0) as u64,
-                None,
-            )
+            if let Some(&(rx_bytes, tx_bytes, last_rx)) = active_map.get(&row.id) {
+                session_json(row, true, rx_bytes, tx_bytes, last_rx)
+            } else {
+                session_json(
+                    row,
+                    false,
+                    row.rx_bytes.max(0) as u64,
+                    row.tx_bytes.max(0) as u64,
+                    None,
+                )
+            }
         })
         .collect::<Vec<_>>();
     Ok(Json(json!({"ok": true, "sessions": sessions})))

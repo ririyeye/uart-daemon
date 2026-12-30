@@ -86,14 +86,49 @@ function sessionMatches(session, path) {
   return session && (samePort(session.device, path) || samePort(session.device_path, path));
 }
 
+function activeSessionById(id) {
+  return id == null ? null : state.activeSessions.find(s => s.id === id) || null;
+}
+
+function activeSessionForDevice(path) {
+  return path ? state.activeSessions.find(s => sessionMatches(s, path)) || null : null;
+}
+
+function upsertActiveSession(session) {
+  if (!session) return;
+  state.activeSessions = state.activeSessions.filter(
+    s => s.id !== session.id && !sessionMatches(s, session.device) && !sessionMatches(s, session.device_path)
+  );
+  state.activeSessions.push(session);
+}
+
+function removeActiveSession(session) {
+  if (!session) {
+    state.activeSessions = [];
+    return;
+  }
+  state.activeSessions = state.activeSessions.filter(s => s.id !== session.id);
+}
+
+function removeActiveDevice(path) {
+  if (!path) return;
+  state.activeSessions = state.activeSessions.filter(s => !sessionMatches(s, path));
+}
+
+function activeSessionsKey(list) {
+  return list.map(s => `${s.id}:${s.baud}:${s.frame}`).sort().join(",");
+}
+
 function selectedSession() {
-  return sessionMatches(state.activeSession, deviceSel.value) ? state.activeSession : null;
+  return activeSessionForDevice(deviceSel.value);
 }
 
 function followSession(session) {
-  if (state.connected && session && session.id !== state.liveSessionId &&
-      (state.target.t === "subscribe_latest" ||
-       (state.target.t === "subscribe_device" && sessionMatches(session, state.target.device)))) {
+  if (!state.connected || !session || session.id === state.liveSessionId) return;
+  if (state.target.t === "subscribe_device" && sessionMatches(session, state.target.device)) {
+    subscribe(state.target);
+  } else if (state.target.t === "subscribe_latest" &&
+             (!state.liveSessionId || sessionMatches(session, state.viewDevice))) {
     subscribe(state.target);
   }
 }
@@ -130,13 +165,16 @@ async function openPort() {
       }),
     });
     const body = await res.json();
+    if (res.ok && body.ok !== false && body.session) {
+      upsertActiveSession(body.session);
+    }
     if (device !== deviceSel.value) return;
     if (!res.ok || body.ok === false) {
       setError(body.error || "打开失败");
       return;
     }
     state.error = "";
-    subscribe({ t: "subscribe_latest" });
+    subscribe({ t: "subscribe_device", device });
     term.focus();
   } catch (err) {
     if (device === deviceSel.value) setError(String(err));
@@ -154,10 +192,17 @@ async function closePort(id) {
     const res = await fetch(`/api/session?session_id=${id}`, { method: "DELETE" });
     const body = await res.json();
     if (!res.ok || body.ok === false) setError(body.error || "关闭失败");
+    else {
+      removeActiveSession({ id });
+      if (state.liveSessionId === id) state.liveSessionId = null;
+      syncPortFrame();
+      renderStatus();
+    }
   } catch (err) {
     setError(String(err));
   } finally {
     await poll();
+    refreshPorts();
     setBusy(false);
     refreshSessions();
   }
@@ -235,15 +280,28 @@ async function poll() {
     const body = await res.json();
     if (request !== statusRequest) return;
     if (!res.ok || !body.ok) throw Error(body.error || "读取串口状态失败");
-    const previousId = state.activeSession?.id;
-    state.activeSession = body.active ? body.session : null;
-    if (previousId !== state.activeSession?.id) {
-      followSession(state.activeSession);
+    const prevKey = activeSessionsKey(state.activeSessions);
+    const sessions = Array.isArray(body.sessions)
+      ? body.sessions
+      : (body.active && body.session ? [body.session] : []);
+    state.activeSessions = sessions;
+    if (state.liveSessionId && !activeSessionById(state.liveSessionId)) {
+      state.liveSessionId = null;
+    }
+    const nextKey = activeSessionsKey(sessions);
+    if (prevKey !== nextKey) {
+      const candidate = activeSessionForDevice(deviceSel.value) || body.session || sessions.at(-1) || null;
+      followSession(candidate);
       refreshPorts();
     }
-    if (body.error && (state.target.t !== "subscribe_device" || state.viewedId === body.latest_id &&
+    const selected = selectedSession();
+    const devError = body.errors && deviceSel.value
+      ? Object.entries(body.errors).find(([dev]) => samePort(dev, deviceSel.value))?.[1]
+      : null;
+    if (devError) state.error = devError;
+    else if (body.error && !body.errors && (state.target.t !== "subscribe_device" || state.viewedId === body.latest_id &&
         sessionMatches(state.viewed, deviceSel.value))) state.error = body.error;
-    else if (body.active) state.error = "";
+    else if (selected || state.error === "连不上 daemon") state.error = "";
     syncPortFrame();
     renderStatus();
   } catch (err) {
@@ -302,13 +360,53 @@ function setError(message) {
 }
 
 function syncPortButton() {
-  const running = !!selectedSession();
+  const running = !!selectedSession() ||
+    (!state.booted && !!knownPorts.find(p => samePort(p.path, deviceSel.value) && p.active));
   portBtn.textContent = running ? "关闭" : "打开";
   portBtn.classList.toggle("primary", !running);
   portBtn.classList.toggle("stop", running);
   portBtn.disabled = portBusy || !state.connected || !deviceSel.value;
-  portBtn.title = running ? "关闭所选串口，停止记录" : state.activeSession ?
-    `打开所选串口并停止 ${state.activeSession.device} 的采集` : "按当前参数打开串口";
+  portBtn.title = running ? "关闭所选串口，停止记录" : "按当前参数打开串口（不影响其他正在采集的串口）";
+}
+
+let activePortsKey = "";
+
+function renderActivePorts() {
+  if (!activePortsEl) return;
+  const sessions = state.activeSessions;
+  activePortsEl.hidden = sessions.length === 0;
+  const currentPath = deviceSel.value || state.viewDevice;
+  const key = sessions
+    .map(s => `${s.id}:${s.device}:${s.baud}:${sessionMatches(s, currentPath) ? 1 : 0}`)
+    .join("|");
+  if (key === activePortsKey) return;
+  activePortsKey = key;
+  activePortsEl.replaceChildren();
+  for (const s of sessions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const activeView = sessionMatches(s, currentPath);
+    btn.className = "port-chip" + (activeView ? " on" : "");
+    const shortName = s.device.replace(/^\/dev\//, "");
+    btn.title = `切换到 ${s.device}（会话 #${s.id} · ${s.baud} ${s.frame}）`;
+    const dotEl = document.createElement("span");
+    dotEl.className = "chip-dot";
+    dotEl.setAttribute("aria-hidden", "true");
+    btn.append(dotEl, document.createTextNode(shortName));
+    btn.addEventListener("click", () => {
+      const targetPath = knownPorts.find(p => sessionMatches(s, p.path))?.path || s.device_path || s.device;
+      if (!samePort(deviceSel.value, targetPath)) {
+        deviceSel.value = targetPath;
+        preferredDevice = targetPath;
+        state.error = "";
+        syncPortFrame();
+        savePrefs();
+      }
+      viewDevice(targetPath);
+      poll();
+    });
+    activePortsEl.appendChild(btn);
+  }
 }
 
 function setBusy(busy) {

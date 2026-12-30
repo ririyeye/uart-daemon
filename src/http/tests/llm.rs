@@ -187,3 +187,139 @@ async fn llm_reports_platform_default_and_rejects_closed_writes() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn llm_drives_multiple_ptys_concurrently() {
+    use serialport::SerialPort;
+    use std::io::Read;
+
+    let tmp = temp_db();
+    let app = App::new(Arc::clone(&tmp.db));
+    let (mut master_a, slave_a) = serialport::TTYPort::pair().expect("pty a");
+    let path_a = slave_a.name().expect("slave a");
+    drop(slave_a);
+    let (mut master_b, slave_b) = serialport::TTYPort::pair().expect("pty b");
+    let path_b = slave_b.name().expect("slave b");
+    drop(slave_b);
+
+    let (st, started_a) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/start")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"device":"{path_a}","exclusive":false}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started_a}");
+    assert_eq!(started_a["active"], true);
+    assert_eq!(started_a["sessions"].as_array().unwrap().len(), 1);
+
+    let (st, started_b) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/start")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"device":"{path_b}","exclusive":false}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started_b}");
+    assert_eq!(started_b["active"], true);
+    assert_eq!(started_b["device"], path_b);
+    assert_eq!(started_b["sessions"].as_array().unwrap().len(), 2);
+
+    // 多路打开时不指定 device/session_id 发送应拒绝，避免发错串口。
+    let (st, err) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/send")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"command":"who","wait_ms":100}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    // 指定 device 分别发送到 A 和 B。
+    let (st, sent_a) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/send")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"device":"{path_a}","command":"cmd-a","wait_ms":300}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_a}");
+    assert!(sent_a["text"].as_str().unwrap().contains("tx cmd-a"));
+
+    let (st, sent_b) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/send")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"device":"{path_b}","command":"cmd-b","wait_ms":300}}"#
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_b}");
+    assert!(sent_b["text"].as_str().unwrap().contains("tx cmd-b"));
+
+    let mut buf = [0u8; 16];
+    master_a
+        .set_timeout(std::time::Duration::from_millis(500))
+        .unwrap();
+    let n_a = master_a.read(&mut buf).unwrap_or(0);
+    assert_eq!(&buf[..n_a], b"cmd-a\r");
+
+    master_b
+        .set_timeout(std::time::Duration::from_millis(500))
+        .unwrap();
+    let n_b = master_b.read(&mut buf).unwrap_or(0);
+    assert_eq!(&buf[..n_b], b"cmd-b\r");
+
+    // 按 device 停止 A，B 保持采集。
+    let (st, stopped_a) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/stop")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"device":"{path_a}"}}"#)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{stopped_a}");
+    assert_eq!(stopped_a["active"], false);
+    assert_eq!(stopped_a["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(stopped_a["sessions"][0]["device"], path_b);
+
+    // 不带参数调用 stop 关闭剩余全部串口。
+    let (st, stopped_all) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/llm/stop")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{stopped_all}");
+    assert_eq!(stopped_all["active"], false);
+    assert!(stopped_all["sessions"].as_array().unwrap().is_empty());
+}

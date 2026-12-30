@@ -145,6 +145,23 @@ input:focus, select:focus, button:focus-visible {
 
 .status { color: var(--muted); min-height: 36px; flex-wrap: wrap; overflow-wrap: anywhere; }
 .status #status-text { color: var(--text); }
+.active-ports { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.active-ports[hidden] { display: none; }
+.port-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-family: ui-monospace, "Sarasa Mono SC", "Noto Sans Mono", monospace;
+}
+.port-chip .chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
 .pager {
   display: flex;
   align-items: center;

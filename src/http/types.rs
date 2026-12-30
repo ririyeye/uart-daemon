@@ -15,6 +15,19 @@ pub(in crate::http) const LLM_DEFAULT_DEVICE: &str = if cfg!(windows) {
 #[derive(Deserialize)]
 pub(in crate::http) struct CloseQuery {
     pub session_id: Option<i64>,
+    pub device: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(in crate::http) struct SessionQuery {
+    pub device: Option<String>,
+    pub session_id: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+pub(in crate::http) struct LlmStop {
+    pub(in crate::http) device: Option<String>,
+    pub(in crate::http) session_id: Option<i64>,
 }
 
 pub(in crate::http) fn parse_ns(value: &str) -> Result<i64, ApiError> {
@@ -52,6 +65,8 @@ pub(in crate::http) struct LlmStart {
 
 #[derive(Deserialize)]
 pub(in crate::http) struct LlmSend {
+    pub(in crate::http) device: Option<String>,
+    pub(in crate::http) session_id: Option<i64>,
     pub(in crate::http) command: Option<String>,
     pub(in crate::http) text: Option<String>,
     pub(in crate::http) b64: Option<String>,
@@ -115,6 +130,8 @@ impl OpenBody {
 
 #[derive(Deserialize)]
 pub(in crate::http) struct WriteBody {
+    pub(in crate::http) device: Option<String>,
+    pub(in crate::http) session_id: Option<i64>,
     pub(in crate::http) text: Option<String>,
     pub(in crate::http) b64: Option<String>,
     pub(in crate::http) source: Option<String>,

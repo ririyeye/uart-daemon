@@ -35,6 +35,7 @@ const statusText = document.getElementById("status-text");
 const counters = document.getElementById("counters");
 const note = document.getElementById("note");
 const dot = document.getElementById("dot");
+const activePortsEl = document.getElementById("active-ports");
 const emptyEl = document.getElementById("empty");
 const toastEl = document.getElementById("toast");
 const termEl = document.getElementById("term");
@@ -86,7 +87,7 @@ const state = {
   pageSize: HISTORY_PAGE,
   rendering: false,
   renderedChunkId: 0,
-  activeSession: null,
+  activeSessions: [],
   error: "",
   chunks: [],
   lines: [],

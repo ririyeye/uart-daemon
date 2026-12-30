@@ -13,7 +13,7 @@ fn stale_browser_input_never_reaches_the_current_write_queue() {
     let (_rx, wake) = wake_pair().unwrap();
     // Keep a capture slot live without opening a device; inspect its actual send queue.
     let (finish, finished) = std::sync::mpsc::channel::<()>();
-    app.slots().capture = Some(Capture {
+    app.slots().captures.push(Capture {
         session_id: 2,
         device: "test".into(),
         stop: Arc::new(AtomicBool::new(false)),
@@ -217,4 +217,89 @@ fn wait_line(db: &Db, session: i64, text: &str) -> crate::db::LineRow {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn two_ports_capture_and_write_concurrently_without_closing_each_other() {
+    let (mut master_a, slave_a) = serialport::TTYPort::pair().expect("pty a");
+    let path_a = slave_a.name().expect("slave a");
+    drop(slave_a);
+    let (mut master_b, slave_b) = serialport::TTYPort::pair().expect("pty b");
+    let path_b = slave_b.name().expect("slave b");
+    drop(slave_b);
+
+    let tmp = temp_db();
+    let app = App::new(Arc::clone(&tmp.db));
+    let mk_cfg = |device: String, baud: u32| PortConfig {
+        device,
+        baud,
+        data_bits: 8,
+        parity: "none".into(),
+        stop_bits: "1".into(),
+        flow: "none".into(),
+        dtr: false,
+        rts: false,
+        exclusive: false,
+    };
+
+    let sess_a = app.open(mk_cfg(path_a.clone(), 115200)).unwrap();
+    let sess_b = app.open(mk_cfg(path_b.clone(), 921600)).unwrap();
+
+    let status = app.status().unwrap();
+    assert!(status.active);
+    assert_eq!(status.sessions.len(), 2);
+    assert!(status.sessions.iter().any(|s| s.session.id == sess_a.id));
+    assert!(status.sessions.iter().any(|s| s.session.id == sess_b.id));
+
+    // 两路同时接收，互不干扰。
+    master_a.write_all(b"from-a\n").unwrap();
+    master_b.write_all(b"from-b\n").unwrap();
+    assert_eq!(wait_line(&tmp.db, sess_a.id, "from-a").dir, Dir::Rx);
+    assert_eq!(wait_line(&tmp.db, sess_b.id, "from-b").dir, Dir::Rx);
+
+    // backlog 按各自设备返回各自的活跃会话。
+    let back_a = app
+        .load_backlog(BacklogTarget::Device(path_a.clone()), 8192)
+        .unwrap();
+    let back_b = app
+        .load_backlog(BacklogTarget::Device(path_b.clone()), 8192)
+        .unwrap();
+    assert_eq!(back_a.active_session_id, Some(sess_a.id));
+    assert_eq!(back_b.active_session_id, Some(sess_b.id));
+
+    // 多路打开时不指定目标禁止盲发；指定 device 或 session_id 定向写入。
+    assert!(app.write(b"ambiguous\r", "test").is_err());
+    app.write_target(b"to-a\r", "test", None, Some(&path_a))
+        .unwrap();
+    app.write_target(b"to-b\r", "test", Some(sess_b.id), None)
+        .unwrap();
+    assert_eq!(wait_line(&tmp.db, sess_a.id, "to-a").dir, Dir::Tx);
+    assert_eq!(wait_line(&tmp.db, sess_b.id, "to-b").dir, Dir::Tx);
+
+    // 重开 A 只替换 A，不影响 B。
+    let sess_a2 = app.open(mk_cfg(path_a.clone(), 57600)).unwrap();
+    assert_ne!(sess_a2.id, sess_a.id);
+    let status = app.status().unwrap();
+    assert_eq!(status.sessions.len(), 2);
+    assert!(status.sessions.iter().any(|s| s.session.id == sess_a2.id));
+    assert!(status.sessions.iter().any(|s| s.session.id == sess_b.id));
+
+    // 关闭 A 后，B 继续采集；saved_port 仅保留 B 为 active。
+    app.close_target(Some(sess_a2.id), None).unwrap();
+    let status = app.status().unwrap();
+    assert_eq!(status.sessions.len(), 1);
+    assert_eq!(status.sessions[0].session.id, sess_b.id);
+    master_b.write_all(b"still-alive-b\n").unwrap();
+    assert_eq!(wait_line(&tmp.db, sess_b.id, "still-alive-b").dir, Dir::Rx);
+    let saved_active = tmp.db.load_active_ports().unwrap();
+    assert_eq!(saved_active.len(), 1);
+    assert_eq!(saved_active[0].device, path_b);
+
+    // shutdown 关闭 B 但保留其 active 标记供重启恢复。
+    app.shutdown();
+    assert!(!app.status().unwrap().active);
+    let saved_after_shutdown = tmp.db.load_active_ports().unwrap();
+    assert_eq!(saved_after_shutdown.len(), 1);
+    assert_eq!(saved_after_shutdown[0].device, path_b);
 }

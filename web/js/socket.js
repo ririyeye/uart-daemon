@@ -120,12 +120,15 @@ function applyBacklog(msg) {
   state.clearedBefore = wasCleared;
   state.lineBudget = state.pinned ? Math.max(LOG_WINDOW, previousLength + LOG_WINDOW) : LOG_WINDOW;
   state.chunkBudget = Math.max(TAIL * 4, state.chunkBytes);
-  if (msg.session && msg.active_session_id && msg.active_session_id === msg.session.id) {
+  if (Array.isArray(msg.active_sessions)) {
     ++statusRequest;
-    state.activeSession = msg.session;
-  } else if (state.activeSession && state.activeSession.id !== msg.active_session_id) {
-    ++statusRequest;
-    state.activeSession = null;
+    state.activeSessions = msg.active_sessions;
+  } else if (msg.session && msg.active_session_id && msg.active_session_id === msg.session.id) {
+    upsertActiveSession(msg.session);
+  } else if (msg.device && !msg.active_session_id && state.target.t !== "subscribe") {
+    removeActiveDevice(msg.device);
+  } else if (msg.session && msg.active_session_id !== msg.session.id) {
+    removeActiveSession(msg.session);
   }
   if (state.target.t !== "subscribe_device") {
     const port = viewedPort();
@@ -180,14 +183,16 @@ function appendLines(msg) {
 
 function onSession(msg) {
   ++statusRequest;
-  if (msg.active) state.activeSession = msg.session;
-  else if (!msg.session || state.activeSession?.id === msg.session.id) state.activeSession = null;
+  if (msg.active && msg.session) upsertActiveSession(msg.session);
+  else removeActiveSession(msg.session);
   if (msg.session?.id === state.viewedId) state.viewed = msg.session;
   if (msg.error && sessionMatches(msg.session, deviceSel.value)) state.error = msg.error;
-  else if (msg.active) state.error = "";
+  else if (msg.active && sessionMatches(msg.session, deviceSel.value)) state.error = "";
   if (msg.active) followSession(msg.session);
+  else if (msg.session && msg.session.id === state.liveSessionId) state.liveSessionId = null;
   syncPortFrame();
   renderStatus();
   refreshPorts();
   refreshSessions();
+  if (!portBusy) poll();
 }

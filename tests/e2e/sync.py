@@ -302,6 +302,41 @@ def run():
         assert js("term.buffer.active.viewportY === term.buffer.active.baseY")
         print("PASS: typing in a history page returns to the live tail")
 
+        # Multi-port concurrent capture: opening the second PTY must not close the first.
+        mode("log")
+        other_session = session("POST", dev=1)
+        write(final + 1301, final + 1305, dev=0)
+        write(28, 35, dev=1)
+        wait(lambda: db.execute("select 1 from lines where text=?", (f"ROW{final + 1305:06}",)).fetchone(), "dev0 row")
+        wait(lambda: db.execute("select 1 from lines where text=?", ("OTHER000035",)).fetchone(), "dev1 row")
+        until("state.activeSessions.length === 2")
+        until(f"state.lines.at(-1)?.text==='ROW{final + 1305:06}'")
+        assert "OTHER" not in js("logEl.textContent")
+
+        dev1_path = os.ttyname(ports[1][1])
+        dev0_path = os.ttyname(ports[0][1])
+        until(f"[...deviceSel.options].some(o => o.value === {json.dumps(dev1_path)})")
+        js(f"deviceSel.value={json.dumps(dev1_path)};deviceSel.dispatchEvent(new Event('change'))")
+        until(f"!state.awaitingBacklog && state.liveSessionId === {other_session}")
+        until("state.lines.at(-1)?.text==='OTHER000035'")
+        assert "ROW" not in js("logEl.textContent")
+        assert js("portBtn.textContent") == "关闭"
+        assert js("statusText.textContent").find("共 2 路采集中") != -1
+
+        # Send a line from the browser to port 1 and verify the PTY master receives it.
+        js("lineInput.value='hi-port1';sendBtn.click()")
+        wait(lambda: select.select([ports[1][0]], [], [], 0)[0], "port 1 tx")
+        assert b"hi-port1\r" in os.read(ports[1][0], 64)
+
+        # Close only port 1 from the web button; port 0 must keep capturing live.
+        js("portBtn.click()")
+        until(f"state.activeSessions.length === 1 && state.activeSessions[0].id === {raw_session}")
+        js(f"deviceSel.value={json.dumps(dev0_path)};deviceSel.dispatchEvent(new Event('change'))")
+        until(f"!state.awaitingBacklog && state.liveSessionId === {raw_session} && portBtn.textContent === '关闭'")
+        write(final + 1306, final + 1308, dev=0)
+        until(f"state.lines.at(-1)?.text==='ROW{final + 1308:06}'")
+        print("PASS: multi-port concurrent capture, isolated live streams, targeted tx and independent close")
+
 
 if __name__ == "__main__":
     run()

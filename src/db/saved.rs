@@ -19,6 +19,17 @@ impl Db {
         .map_err(Into::into)
     }
 
+    pub fn load_active_ports(&self) -> anyhow::Result<Vec<SavedPort>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
+            "SELECT device, baud, data_bits, parity, stop_bits, flow, dtr, rts
+             FROM saved_port WHERE active != 0
+             ORDER BY is_last ASC, updated_wall_ns ASC",
+        )?;
+        let rows = stmt.query_map([], map_saved_port)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_saved_ports(&self) -> anyhow::Result<Vec<SavedPort>> {
         let conn = self.reader();
         let mut stmt = conn.prepare(

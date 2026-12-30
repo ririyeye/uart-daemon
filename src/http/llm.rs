@@ -1,12 +1,16 @@
 //! 给程序和 LLM 用的串口控制接口。
 
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde_json::{json, Value};
 
 use super::error::{blocking, ApiError};
-use super::types::{decode_b64, LlmReadQuery, LlmSend, LlmStart, OpenBody, LLM_DEFAULT_DEVICE};
-use crate::app::App;
+use super::types::{
+    decode_b64, CloseQuery, LlmReadQuery, LlmSend, LlmStart, LlmStop, OpenBody, SessionQuery,
+    LLM_DEFAULT_DEVICE,
+};
+use crate::app::{ActiveSession, App};
 use crate::db::{LineRow, SessionRow};
 use crate::ports::{normalize_device, same_device};
 use crate::timeutil::format_local_ns;
@@ -14,15 +18,15 @@ use crate::timeutil::format_local_ns;
 pub(in crate::http) async fn llm_help() -> Json<Value> {
     Json(json!({
         "ok": true,
-        "summary": format!("控制本机串口。调试口默认 {LLM_DEFAULT_DEVICE}，115200 8N1，DTR/RTS 拉低。发送命令默认在末尾补 CR。"),
+        "summary": format!("控制本机串口，支持同时采集多个串口。调试口默认 {LLM_DEFAULT_DEVICE}，115200 8N1，DTR/RTS 拉低。发送命令默认在末尾补 CR；打开多个串口时请用 device 或 session_id 指定目标。"),
         "commands": [
-            {"method": "GET", "path": "/api/llm/status", "use": "串口是否打开、当前会话、收发字节"},
-            {"method": "GET", "path": "/api/llm/ports", "use": "现在能看到的串口"},
-            {"method": "POST", "path": "/api/llm/start", "body": {"device": LLM_DEFAULT_DEVICE, "baud": 115200}, "use": format!("打开串口并开始记录。不填 device 时用 {LLM_DEFAULT_DEVICE}")},
-            {"method": "POST", "path": "/api/llm/stop", "use": "关闭串口，停止记录"},
-            {"method": "POST", "path": "/api/llm/send", "body": {"command": "ll", "wait_ms": 800, "n": 40}, "use": "发送一条命令。默认补 CR，等一小段时间后把新出现的行一起返回"},
-            {"method": "GET", "path": "/api/llm/lines?n=50", "use": "这块串口最新的 n 行文本"},
-            {"method": "GET", "path": "/api/llm/history?n=50&before_id=123", "use": "按写入顺序往前翻。before_id 用上一页最小的 id，省略则从最新开始"},
+            {"method": "GET", "path": "/api/llm/status", "use": "全部活跃串口列表及当前焦点状态；可带 ?device= 或 ?session_id= 查指定串口"},
+            {"method": "GET", "path": "/api/llm/ports", "use": "现在能看到的串口（含各串口是否使用中）"},
+            {"method": "POST", "path": "/api/llm/start", "body": {"device": LLM_DEFAULT_DEVICE, "baud": 115200}, "use": format!("打开串口并开始记录（不会关闭其他串口）。不填 device 时用 {LLM_DEFAULT_DEVICE}")},
+            {"method": "POST", "path": "/api/llm/stop", "body": {"device": LLM_DEFAULT_DEVICE}, "use": "关闭指定串口（支持 body/query 传 device 或 session_id）；不传参数则关闭全部串口"},
+            {"method": "POST", "path": "/api/llm/send", "body": {"device": LLM_DEFAULT_DEVICE, "command": "ll", "wait_ms": 800, "n": 40}, "use": "发送一条命令。默认补 CR，等一小段时间后把该串口新出现的行一起返回；多串口同时打开时需填 device 或 session_id"},
+            {"method": "GET", "path": "/api/llm/lines?n=50&device=/dev/ttyUSB0", "use": "指定串口（或当前焦点串口）最新的 n 行文本"},
+            {"method": "GET", "path": "/api/llm/history?n=50&before_id=123&device=/dev/ttyUSB0", "use": "按写入顺序往前翻。before_id 用上一页最小的 id，省略则从最新开始"},
             {"method": "GET", "path": "/api/reg/sessions", "use": "列出基带寄存器 FSM 追踪会话"},
             {"method": "GET", "path": "/api/reg/frames?session_id=1&limit=100", "use": "按时间/状态/脏页筛选寄存器追踪帧元数据"},
             {"method": "GET", "path": "/api/reg/snapshot?ts_wall_ns=...&page=8", "use": "还原任意帧或时刻的完整 16 页（或单页）基带寄存器值"},
@@ -32,9 +36,13 @@ pub(in crate::http) async fn llm_help() -> Json<Value> {
     }))
 }
 
-pub(in crate::http) async fn llm_status(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+pub(in crate::http) async fn llm_status(
+    State(app): State<App>,
+    Query(query): Query<SessionQuery>,
+) -> Result<Json<Value>, ApiError> {
     let app2 = app.clone();
-    let value = blocking(move || llm_status_value(&app2)).await?;
+    let value =
+        blocking(move || llm_status_value_for(&app2, query.device, query.session_id)).await?;
     Ok(Json(value))
 }
 
@@ -59,31 +67,51 @@ pub(in crate::http) async fn llm_start(
     }
     .into_config()?;
     let baud = cfg.baud;
+    let opened_device = normalize_device(&cfg.device);
     let app2 = app.clone();
-    let device_for_check = cfg.device.clone();
+    let device_for_check = opened_device.clone();
     let already = blocking(move || {
         let status = app2
             .status()
             .map_err(|err| ApiError::internal(err.to_string()))?;
-        let same = status.active
-            && status.session.as_ref().is_some_and(|row| {
-                same_device(&row.device, &device_for_check) && row.baud == baud as i64
-            });
+        let same = status.sessions.iter().any(|item| {
+            same_device(&item.session.device, &device_for_check) && item.session.baud == baud as i64
+        });
         Ok(same)
     })
     .await?;
-    if already {
-        return llm_status(State(app)).await;
+    if !already {
+        let app2 = app.clone();
+        blocking(move || app2.open(cfg).map(|_| ()).map_err(ApiError::bad)).await?;
     }
     let app2 = app.clone();
-    blocking(move || app2.open(cfg).map(|_| ()).map_err(ApiError::bad)).await?;
-    llm_status(State(app)).await
+    let value = blocking(move || llm_status_value_for(&app2, Some(opened_device), None)).await?;
+    Ok(Json(value))
 }
 
-pub(in crate::http) async fn llm_stop(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+pub(in crate::http) async fn llm_stop(
+    State(app): State<App>,
+    Query(query): Query<CloseQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let stop: LlmStop = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        LlmStop::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::bad(format!("请求体 JSON 无效: {err}")))?
+    };
+    let session_id = stop.session_id.or(query.session_id);
+    let device = stop.device.or(query.device);
     let app2 = app.clone();
-    blocking(move || app2.close().map_err(ApiError::bad)).await?;
-    llm_status(State(app)).await
+    let device_for_close = device.clone();
+    blocking(move || {
+        app2.close_target(session_id, device_for_close.as_deref())
+            .map_err(ApiError::bad)
+    })
+    .await?;
+    let app2 = app.clone();
+    let value = blocking(move || llm_status_value_for(&app2, device, session_id)).await?;
+    Ok(Json(value))
 }
 
 pub(in crate::http) async fn llm_send(
@@ -93,20 +121,41 @@ pub(in crate::http) async fn llm_send(
     let data = llm_command_bytes(&body)?;
     let wait_ms = body.wait_ms.unwrap_or(800).min(5_000);
     let n = body.n.unwrap_or(40).clamp(1, 200);
+    let device = body
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_device);
+    let session_id = body.session_id;
     let app2 = app.clone();
-    let before = blocking(move || llm_newest_line_id(&app2)).await?;
-    let written = app.write(&data, "llm").map_err(|message| {
-        if message.contains("未打开") {
-            ApiError::conflict(message)
-        } else {
-            ApiError::bad(message)
-        }
-    })?;
+    let device_before = device.clone();
+    let (target_session_id, before) =
+        blocking(move || llm_newest_line_id(&app2, device_before, session_id)).await?;
+    let written = app
+        .write_target(&data, "llm", session_id, device.as_deref())
+        .map_err(|message| {
+            if message.contains("未打开") {
+                ApiError::conflict(message)
+            } else {
+                ApiError::bad(message)
+            }
+        })?;
     if wait_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
     }
     let app2 = app.clone();
-    let value = blocking(move || llm_lines_after(&app2, before, n, written)).await?;
+    let value = blocking(move || {
+        llm_lines_after(
+            &app2,
+            device,
+            session_id.or(target_session_id),
+            before,
+            n,
+            written,
+        )
+    })
+    .await?;
     Ok(Json(value))
 }
 
@@ -165,46 +214,115 @@ pub(in crate::http) fn llm_line_count(n: Option<usize>, limit: Option<usize>) ->
     n.or(limit).unwrap_or(50).clamp(1, 500)
 }
 
+#[allow(dead_code)]
 pub(in crate::http) fn llm_status_value(app: &App) -> Result<Value, ApiError> {
-    let target = llm_target(app, None, None)?;
+    llm_status_value_for(app, None, None)
+}
+
+pub(in crate::http) fn llm_status_value_for(
+    app: &App,
+    device: Option<String>,
+    session_id: Option<i64>,
+) -> Result<Value, ApiError> {
+    let target = llm_target(app, device.clone(), session_id)?;
     let status = app
         .status()
         .map_err(|err| ApiError::internal(err.to_string()))?;
+    let active_item = target.session.as_ref().and_then(|row| {
+        status
+            .sessions
+            .iter()
+            .find(|item| item.session.id == row.id)
+    });
+    let (rx_bytes, tx_bytes, last_rx_wall_ns) = match active_item {
+        Some(item) => (item.rx_bytes, item.tx_bytes, item.last_rx_wall_ns),
+        None => (0, 0, None),
+    };
+    let focused_error = if device.is_some() || session_id.is_some() {
+        status
+            .errors
+            .iter()
+            .rev()
+            .find(|(d, _)| same_device(d, &target.device))
+            .map(|(_, msg)| msg.clone())
+    } else {
+        status.error.clone()
+    };
+    let sessions: Vec<Value> = status
+        .sessions
+        .iter()
+        .map(llm_active_session_json)
+        .collect();
     Ok(json!({
         "ok": true,
-        "active": status.active,
-        "error": status.error,
+        "active": target.active,
+        "error": focused_error,
         "device": target.session.as_ref().map(|row| row.device.clone()).unwrap_or(target.device),
         "session_id": target.session.as_ref().map(|row| row.id),
         "baud": target.session.as_ref().map(|row| row.baud),
         "frame": target.session.as_ref().map(|row| row.frame()),
-        "rx_bytes": status.rx_bytes,
-        "tx_bytes": status.tx_bytes,
-        "last_rx_wall_ns": status.last_rx_wall_ns.map(|value| value.to_string()),
+        "rx_bytes": rx_bytes,
+        "tx_bytes": tx_bytes,
+        "last_rx_wall_ns": last_rx_wall_ns.map(|value| value.to_string()),
+        "sessions": sessions,
     }))
 }
 
-pub(in crate::http) fn llm_newest_line_id(app: &App) -> Result<i64, ApiError> {
+fn llm_active_session_json(item: &ActiveSession) -> Value {
+    json!({
+        "device": item.session.device,
+        "session_id": item.session.id,
+        "baud": item.session.baud,
+        "frame": item.session.frame(),
+        "rx_bytes": item.rx_bytes,
+        "tx_bytes": item.tx_bytes,
+        "last_rx_wall_ns": item.last_rx_wall_ns.map(|value| value.to_string()),
+    })
+}
+
+pub(in crate::http) fn llm_newest_line_id(
+    app: &App,
+    device: Option<String>,
+    session_id: Option<i64>,
+) -> Result<(Option<i64>, i64), ApiError> {
     let status = app
         .status()
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some(session) = status.session else {
-        return Ok(0);
+    let active = if let Some(id) = session_id {
+        status.sessions.iter().find(|item| item.session.id == id)
+    } else if let Some(ref dev) = device {
+        status
+            .sessions
+            .iter()
+            .rev()
+            .find(|item| same_device(&item.session.device, dev))
+    } else if status.sessions.len() == 1 {
+        status.sessions.first()
+    } else {
+        None
+    };
+    let Some(item) = active else {
+        return Ok((None, 0));
     };
     let rows = app
         .db()
-        .lines_tail(session.id, 1)
+        .lines_tail(item.session.id, 1)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(rows.last().map(|line| line.id).unwrap_or(0))
+    Ok((
+        Some(item.session.id),
+        rows.last().map(|line| line.id).unwrap_or(0),
+    ))
 }
 
 pub(in crate::http) fn llm_lines_after(
     app: &App,
+    device: Option<String>,
+    session_id: Option<i64>,
     before: i64,
     n: usize,
     written: usize,
 ) -> Result<Value, ApiError> {
-    let target = llm_target(app, None, None)?;
+    let target = llm_target(app, device, session_id)?;
     let rows = if let Some(session) = target.session.as_ref() {
         let mut rows = app
             .db()
@@ -244,9 +362,9 @@ pub(in crate::http) fn llm_target(
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::bad(format!("会话 {id} 不存在")))?;
         let active = status
-            .session
-            .as_ref()
-            .is_some_and(|row| row.id == session.id);
+            .sessions
+            .iter()
+            .any(|item| item.session.id == session.id);
         let device = session.device.clone();
         return Ok(LlmFocus {
             device,
@@ -256,15 +374,18 @@ pub(in crate::http) fn llm_target(
     }
     if let Some(device) = device.filter(|value| !value.trim().is_empty()) {
         let device = normalize_device(&device);
-        let active = status
-            .session
-            .as_ref()
-            .is_some_and(|row| same_device(&row.device, &device));
-        let session = if active {
-            status.session.clone()
-        } else {
-            db.latest_session_for_device(&device)
-                .map_err(|err| ApiError::internal(err.to_string()))?
+        let live = status
+            .sessions
+            .iter()
+            .rev()
+            .find(|item| same_device(&item.session.device, &device))
+            .map(|item| item.session.clone());
+        let active = live.is_some();
+        let session = match live {
+            Some(row) => Some(row),
+            None => db
+                .latest_session_for_device(&device)
+                .map_err(|err| ApiError::internal(err.to_string()))?,
         };
         return Ok(LlmFocus {
             device,

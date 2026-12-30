@@ -346,7 +346,7 @@ fn existing_database_starts_reclaiming_free_pages() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let has_idx: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_lines_start_chunk'",
@@ -363,6 +363,66 @@ fn existing_database_starts_reclaiming_free_pages() {
         )
         .unwrap();
     assert_eq!(has_reg_tbl, 1);
+}
+
+#[test]
+fn migrate_v4_to_v5_marks_last_port_active_and_tracks_multi_port_state() {
+    let path = std::env::temp_dir().join(format!(
+        "uart-daemon-v4-to-v5-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE saved_port (
+                device          TEXT PRIMARY KEY,
+                baud            INTEGER NOT NULL,
+                data_bits       INTEGER NOT NULL,
+                parity          TEXT    NOT NULL,
+                stop_bits       TEXT    NOT NULL,
+                flow            TEXT    NOT NULL,
+                dtr             INTEGER NOT NULL,
+                rts             INTEGER NOT NULL,
+                is_last         INTEGER NOT NULL DEFAULT 0,
+                updated_wall_ns INTEGER NOT NULL
+            );
+            INSERT INTO saved_port VALUES ('/dev/ttyUSB0', 115200, 8, 'none', '1', 'none', 0, 0, 1, 100);
+            INSERT INTO saved_port VALUES ('/dev/ttyUSB1', 921600, 8, 'none', '1', 'none', 0, 0, 0, 50);
+            PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+    let db = std::sync::Arc::new(Db::open_max(&path, MAX_DB_BYTES).unwrap());
+    let tmp = TempDb {
+        db,
+        _files: TempDbFiles(path),
+    };
+    let active = tmp.db.load_active_ports().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].device, "/dev/ttyUSB0");
+
+    let mut usb1 = cfg();
+    usb1.device = "/dev/ttyUSB1".into();
+    usb1.baud = 921600;
+    tmp.db.save_last_port(&usb1, stamp(200)).unwrap();
+    let active = tmp.db.load_active_ports().unwrap();
+    assert_eq!(
+        active.iter().map(|p| p.device.as_str()).collect::<Vec<_>>(),
+        vec!["/dev/ttyUSB0", "/dev/ttyUSB1"]
+    );
+
+    tmp.db.mark_port_closed("/dev/ttyUSB0").unwrap();
+    let active = tmp.db.load_active_ports().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].device, "/dev/ttyUSB1");
+
+    tmp.db.mark_all_ports_closed().unwrap();
+    assert!(tmp.db.load_active_ports().unwrap().is_empty());
 }
 
 #[test]

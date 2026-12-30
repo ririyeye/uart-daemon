@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS saved_port (
     dtr             INTEGER NOT NULL,
     rts             INTEGER NOT NULL,
     is_last         INTEGER NOT NULL DEFAULT 0,
+    active          INTEGER NOT NULL DEFAULT 0,
     updated_wall_ns INTEGER NOT NULL
 );
 
@@ -182,11 +183,28 @@ CREATE INDEX IF NOT EXISTS idx_reg_frames_bb_ts ON reg_frames(session_id, ts_bb_
 CREATE INDEX IF NOT EXISTS idx_reg_frames_kf ON reg_frames(session_id, keyframe_id, id);
 "#;
 
+fn migrate_v4_to_v5(conn: &Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(saved_port)")?;
+    let has_active = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == "active");
+    if !has_active {
+        conn.execute_batch(
+            "ALTER TABLE saved_port ADD COLUMN active INTEGER NOT NULL DEFAULT 0;
+             UPDATE saved_port SET active = 1 WHERE is_last = 1;",
+        )
+        .context("升级到版本 5 失败")?;
+    }
+    Ok(())
+}
+
 pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<()> {
     match version {
         0 => {
             conn.execute_batch(SCHEMA).context("创建数据库表失败")?;
-            conn.execute_batch("PRAGMA user_version = 4")
+            conn.execute_batch("PRAGMA user_version = 5")
                 .context("写入数据库版本失败")?;
         }
         1 => {
@@ -196,7 +214,8 @@ pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<
                 .context("升级到版本 3 失败")?;
             conn.execute_batch(MIGRATE_V3_TO_V4)
                 .context("升级到版本 4 失败")?;
-            conn.execute_batch("PRAGMA user_version = 4")
+            migrate_v4_to_v5(conn)?;
+            conn.execute_batch("PRAGMA user_version = 5")
                 .context("写入数据库版本失败")?;
         }
         2 => {
@@ -204,16 +223,23 @@ pub(in crate::db) fn migrate(conn: &Connection, version: i64) -> anyhow::Result<
                 .context("升级到版本 3 失败")?;
             conn.execute_batch(MIGRATE_V3_TO_V4)
                 .context("升级到版本 4 失败")?;
-            conn.execute_batch("PRAGMA user_version = 4")
+            migrate_v4_to_v5(conn)?;
+            conn.execute_batch("PRAGMA user_version = 5")
                 .context("写入数据库版本失败")?;
         }
         3 => {
             conn.execute_batch(MIGRATE_V3_TO_V4)
                 .context("升级到版本 4 失败")?;
-            conn.execute_batch("PRAGMA user_version = 4")
+            migrate_v4_to_v5(conn)?;
+            conn.execute_batch("PRAGMA user_version = 5")
                 .context("写入数据库版本失败")?;
         }
-        4 => {}
+        4 => {
+            migrate_v4_to_v5(conn)?;
+            conn.execute_batch("PRAGMA user_version = 5")
+                .context("写入数据库版本失败")?;
+        }
+        5 => {}
         other => anyhow::bail!("数据库版本 {other} 与当前程序不兼容"),
     }
     Ok(())

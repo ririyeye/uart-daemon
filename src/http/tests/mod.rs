@@ -46,11 +46,12 @@ fn port_list_marks_com_alias_and_uses_its_latest_settings() {
         label: "COM10".into(),
     }];
     let saved = tmp.db.list_saved_ports().unwrap();
-    let body = port_list(listed, Some(r"\\.\com10"), &saved);
+    let body = port_list(listed, &[r"\\.\com10".into()], &saved);
     assert_eq!(body["ports"].as_array().unwrap().len(), 1);
     let item = &body["ports"][0];
     assert_eq!(item["path"], "COM10");
     assert_eq!(item["label"], "COM10  · 使用中");
+    assert_eq!(item["active"], true);
     assert_eq!(item["baud"], 115200);
 }
 
@@ -340,6 +341,171 @@ async fn closing_a_stale_selection_conflicts_but_unconditional_close_is_idempote
         .await;
         assert_eq!(status, expected);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_port_http_and_websocket_streams_stay_isolated() {
+    use serialport::SerialPort;
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let tmp = temp_db();
+    let app = App::new(Arc::clone(&tmp.db));
+    let (mut master_a, slave_a) = serialport::TTYPort::pair().unwrap();
+    let dev_a = slave_a.name().unwrap();
+    drop(slave_a);
+    let (mut master_b, slave_b) = serialport::TTYPort::pair().unwrap();
+    let dev_b = slave_b.name().unwrap();
+    drop(slave_b);
+
+    let (st_a, opened_a) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/session")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"device": dev_a, "exclusive": false}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "{opened_a}");
+    let id_a = opened_a["session"]["id"].as_i64().unwrap();
+
+    let (st_b, opened_b) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/session")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"device": dev_b, "exclusive": false}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{opened_b}");
+    let id_b = opened_b["session"]["id"].as_i64().unwrap();
+
+    let (st, state_body) = llm_body(
+        app.clone(),
+        Request::builder()
+            .uri("/api/session")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state_body["active"], true);
+    assert_eq!(state_body["sessions"].as_array().unwrap().len(), 2);
+
+    let (st, ports_body) = llm_body(
+        app.clone(),
+        Request::builder()
+            .uri("/api/ports")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let active_ports: Vec<&Value> = ports_body["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["active"] == true)
+        .collect();
+    assert_eq!(active_ports.len(), 2);
+
+    // 两个 WebSocket 分别订阅 dev_a 和 dev_b，各自只收到自己串口的实时行。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+
+    ws_a.send(WsMsg::Text(
+        json!({"t": "subscribe_device", "device": dev_a, "request_id": 1}).to_string(),
+    ))
+    .await
+    .unwrap();
+    ws_b.send(WsMsg::Text(
+        json!({"t": "subscribe_device", "device": dev_b, "request_id": 2}).to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let back_a: Value =
+        serde_json::from_str(ws_a.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let back_b: Value =
+        serde_json::from_str(ws_b.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(back_a["active_session_id"], id_a);
+    assert_eq!(back_b["active_session_id"], id_b);
+
+    writeln!(master_a, "only-for-a").unwrap();
+    writeln!(master_b, "only-for-b").unwrap();
+
+    async fn wait_text<S>(ws: &mut S, expected_sid: i64, expected_text: &str)
+    where
+        S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let raw = ws.next().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(raw.to_text().unwrap()).unwrap();
+                if msg["t"] == "lines" {
+                    assert_eq!(msg["session_id"], expected_sid);
+                    if msg["lines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|line| line["text"] == expected_text)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    wait_text(&mut ws_a, id_a, "only-for-a").await;
+    wait_text(&mut ws_b, id_b, "only-for-b").await;
+
+    // 仅关闭 A，B 保持活跃。
+    let (st, _) = llm_body(
+        app.clone(),
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/session?session_id={id_a}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, after_close) = llm_body(
+        app.clone(),
+        Request::builder()
+            .uri("/api/session")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_close["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(after_close["sessions"][0]["id"], id_b);
+
+    ws_a.close(None).await.unwrap();
+    ws_b.close(None).await.unwrap();
+    app.close().unwrap();
+    server.abort();
 }
 
 mod llm;

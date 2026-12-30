@@ -7,7 +7,7 @@ pub(in crate::http) fn page(body: &'static str, content_type: &'static str) -> i
     (
         [
             (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         body,
     )

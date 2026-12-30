@@ -45,9 +45,9 @@ struct Cli {
     #[arg(long, default_value = "4G", value_parser = parse_db_max, value_name = "SIZE")]
     db_max: u64,
 
-    /// 启动后立即打开的串口。不填就等网页或 API
+    /// 启动后立即打开的串口，可重复传入多个。不填就尝试恢复上次打开的串口
     #[arg(long)]
-    device: Option<String>,
+    device: Vec<String>,
 
     #[arg(long, default_value_t = 115200)]
     baud: u32,
@@ -105,41 +105,48 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
     let db = Arc::new(Db::open_max(&db_path, cli.db_max)?);
     let app = App::new(db);
 
-    if let Some(device) = cli.device.clone() {
-        let cfg = PortConfig {
-            device,
-            baud: cli.baud,
-            data_bits: cli.data_bits,
-            parity: cli.parity.clone(),
-            stop_bits: cli.stop_bits.clone(),
-            flow: cli.flow.clone(),
-            dtr: cli.dtr,
-            rts: cli.rts,
-            exclusive: !cli.shared,
-        };
-        let session = app.open(cfg).map_err(anyhow::Error::msg)?;
-        println!(
-            "串口         {} @ {} {}",
-            session.device,
-            session.baud,
-            session.frame()
-        );
-    } else if let Some(saved) = app.db().load_last_port()? {
-        if ports::is_present(&saved.device) {
-            match app.open(saved.to_config()) {
-                Ok(session) => println!(
-                    "串口         恢复 {} @ {} {}",
-                    session.device,
-                    session.baud,
-                    session.frame()
-                ),
-                Err(err) => println!("串口         上次的 {} 打不开: {err}", saved.device),
-            }
-        } else {
-            println!("串口         上次的 {} 不在，等网页里再选", saved.device);
+    if !cli.device.is_empty() {
+        for device in cli.device.clone() {
+            let cfg = PortConfig {
+                device,
+                baud: cli.baud,
+                data_bits: cli.data_bits,
+                parity: cli.parity.clone(),
+                stop_bits: cli.stop_bits.clone(),
+                flow: cli.flow.clone(),
+                dtr: cli.dtr,
+                rts: cli.rts,
+                exclusive: !cli.shared,
+            };
+            let session = app.open(cfg).map_err(anyhow::Error::msg)?;
+            println!(
+                "串口         {} @ {} {}",
+                session.device,
+                session.baud,
+                session.frame()
+            );
         }
     } else {
-        println!("串口         未打开，在网页里选择");
+        let saved_ports = app.db().load_active_ports()?;
+        if saved_ports.is_empty() {
+            println!("串口         未打开，在网页里选择");
+        } else {
+            for saved in saved_ports {
+                if ports::is_present(&saved.device) {
+                    match app.open(saved.to_config()) {
+                        Ok(session) => println!(
+                            "串口         恢复 {} @ {} {}",
+                            session.device,
+                            session.baud,
+                            session.frame()
+                        ),
+                        Err(err) => println!("串口         上次的 {} 打不开: {err}", saved.device),
+                    }
+                } else {
+                    println!("串口         上次的 {} 不在，等网页里再选", saved.device);
+                }
+            }
+        }
     }
 
     let addr: SocketAddr = cli
@@ -167,7 +174,7 @@ async fn serve_async(cli: Cli) -> anyhow::Result<()> {
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             println!("正在关闭…");
-            let _ = tokio::task::spawn_blocking(move || shutting_down.close()).await;
+            let _ = tokio::task::spawn_blocking(move || shutting_down.shutdown()).await;
         })
         .await?;
     Ok(())
@@ -280,5 +287,18 @@ mod cli_tests {
         assert!(parse_db_max("32K").is_err());
         assert!(parse_db_max("4GB extra").is_err());
         assert!(Cli::try_parse_from(["uart-daemon", "--db-max", "nope"]).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_multiple_devices() {
+        let cli = Cli::try_parse_from([
+            "uart-daemon",
+            "--device",
+            "/dev/ttyUSB0",
+            "--device",
+            "/dev/ttyUSB1",
+        ])
+        .unwrap();
+        assert_eq!(cli.device, vec!["/dev/ttyUSB0", "/dev/ttyUSB1"]);
     }
 }

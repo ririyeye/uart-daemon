@@ -109,7 +109,8 @@ lineInput.addEventListener("keydown", (event) => {
 });
 sessionSel.addEventListener("change", () => {
   if (sessionSel.value === "latest") {
-    subscribe({ t: "subscribe_latest" });
+    if (deviceSel.value) subscribe({ t: "subscribe_device", device: deviceSel.value });
+    else subscribe({ t: "subscribe_latest" });
   } else {
     subscribe({ t: "subscribe", session_id: Number(sessionSel.value) });
   }

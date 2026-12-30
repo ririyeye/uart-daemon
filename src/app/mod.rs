@@ -1,4 +1,4 @@
-//! 会话与串口开关。
+//! 会话与多串口开关。
 
 mod backlog;
 
@@ -16,6 +16,7 @@ use crate::capture::{
 };
 use crate::config::PortConfig;
 use crate::db::{ChunkRow, Db, LineRow, SessionRow};
+use crate::ports::same_device;
 use crate::serial::{open_port, wake_pair, WakeTx};
 use crate::timeutil::stamp;
 
@@ -26,13 +27,15 @@ pub struct App {
 
 struct Inner {
     db: Arc<Db>,
+    /// 串行化串口打开/关闭，避免并发操作同一物理设备时互相竞争独占句柄。
+    op_lock: Mutex<()>,
     slots: Mutex<Slots>,
     live: broadcast::Sender<LiveEvent>,
 }
 
 struct Slots {
-    capture: Option<Capture>,
-    last_error: Option<String>,
+    captures: Vec<Capture>,
+    last_errors: Vec<(String, String)>,
 }
 
 struct Capture {
@@ -75,13 +78,26 @@ impl Capture {
     }
 }
 
-pub struct Status {
-    pub active: bool,
-    pub error: Option<String>,
-    pub session: Option<SessionRow>,
+#[derive(Clone)]
+pub struct ActiveSession {
+    pub session: SessionRow,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub last_rx_wall_ns: Option<i64>,
+}
+
+pub struct Status {
+    pub active: bool,
+    pub error: Option<String>,
+    pub errors: Vec<(String, String)>,
+    pub session: Option<SessionRow>,
+    #[allow(dead_code)]
+    pub rx_bytes: u64,
+    #[allow(dead_code)]
+    pub tx_bytes: u64,
+    #[allow(dead_code)]
+    pub last_rx_wall_ns: Option<i64>,
+    pub sessions: Vec<ActiveSession>,
     pub latest_id: Option<i64>,
 }
 
@@ -95,6 +111,7 @@ pub enum BacklogTarget {
 pub struct Backlog {
     pub session: Option<SessionRow>,
     pub active_session_id: Option<i64>,
+    pub active_sessions: Vec<ActiveSession>,
     pub device: Option<String>,
     pub show_marker: bool,
     pub history_lines: Vec<LineRow>,
@@ -115,9 +132,10 @@ impl App {
         Self {
             inner: Arc::new(Inner {
                 db,
+                op_lock: Mutex::new(()),
                 slots: Mutex::new(Slots {
-                    capture: None,
-                    last_error: None,
+                    captures: Vec::new(),
+                    last_errors: Vec::new(),
                 }),
                 live,
             }),
@@ -139,21 +157,26 @@ impl App {
     pub fn open(&self, mut cfg: PortConfig) -> Result<SessionRow, String> {
         cfg.validate()?;
         cfg.device = crate::ports::normalize_device(&cfg.device);
-        let port = open_port(&cfg)?;
-        let (wake_r, wake_w) = wake_pair().map_err(|err| format!("创建唤醒通道失败: {err}"))?;
+        let _op = self
+            .inner
+            .op_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let db = Arc::clone(&self.inner.db);
         let live = self.inner.live.clone();
-        let (reaped, previous) = {
+        // 只替换同一物理设备的旧会话，不影响其他正在采集的串口。
+        let (reaped, previous_same) = {
             let mut slots = self.slots();
             let reaped = self.reap(&mut slots);
-            let previous = slots.capture.take();
-            slots.last_error = None;
-            (reaped, previous)
+            let previous_same = take_by_device(&mut slots.captures, &cfg.device);
+            clear_device_error(&mut slots.last_errors, &cfg.device);
+            (reaped, previous_same)
         };
-        if let Some(capture) = reaped {
-            capture.detach_db();
-        }
-        drop(previous);
+        detach_all(reaped);
+        drop(previous_same);
+
+        let port = open_port(&cfg)?;
+        let (wake_r, wake_w) = wake_pair().map_err(|err| format!("创建唤醒通道失败: {err}"))?;
         let session = db
             .insert_session(&cfg, stamp())
             .map_err(|err| format!("数据库错误: {err:#}"))?;
@@ -168,7 +191,7 @@ impl App {
         let queue_db = Arc::clone(&queue);
         let stats_db = Arc::clone(&stats);
         let db_join = match std::thread::Builder::new()
-            .name("uart-db".into())
+            .name(format!("uart-db-{session_id}"))
             .spawn(move || persist_loop(session_id, db_thread, live_thread, queue_db, stats_db))
         {
             Ok(join) => join,
@@ -182,7 +205,7 @@ impl App {
         let queue_io = Arc::clone(&queue);
         let stats_io = Arc::clone(&stats);
         let io_join = match std::thread::Builder::new()
-            .name("uart-io".into())
+            .name(format!("uart-io-{session_id}"))
             .spawn(move || io_loop(port, write_rx, wake_r, stop_thread, queue_io, stats_io))
         {
             Ok(join) => join,
@@ -194,7 +217,7 @@ impl App {
         };
         {
             let mut slots = self.slots();
-            slots.capture = Some(Capture {
+            slots.captures.push(Capture {
                 session_id,
                 device: cfg.device.clone(),
                 stop,
@@ -217,25 +240,103 @@ impl App {
         Ok(session)
     }
 
+    #[allow(dead_code)]
     pub fn close(&self) -> Result<(), String> {
-        self.close_if_current(None)
+        self.close_target(None, None)
     }
 
+    #[allow(dead_code)]
     pub fn close_if_current(&self, expected: Option<i64>) -> Result<(), String> {
-        let old = {
+        self.close_target(expected, None)
+    }
+
+    pub fn close_target(&self, expected: Option<i64>, device: Option<&str>) -> Result<(), String> {
+        let _op = self
+            .inner
+            .op_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let device = device
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(crate::ports::normalize_device);
+        let (reaped, result) = {
             let mut slots = self.slots();
-            if expected.is_some() && slots.capture.as_ref().map(|c| c.session_id) != expected {
-                return Err("串口会话已切换，请按当前状态重试".into());
-            }
-            slots.last_error = None;
-            slots.capture.take()
+            let reaped = self.reap(&mut slots);
+            let res: Result<(Vec<Capture>, Option<String>), String> =
+                if let Some(expected_id) = expected {
+                    if let Some(pos) = slots
+                        .captures
+                        .iter()
+                        .position(|capture| capture.session_id == expected_id)
+                    {
+                        if let Some(ref dev) = device {
+                            if !same_device(&slots.captures[pos].device, dev) {
+                                Err("串口会话已切换，请按当前状态重试".into())
+                            } else {
+                                let cap = slots.captures.remove(pos);
+                                let dev_name = cap.device.clone();
+                                clear_device_error(&mut slots.last_errors, &dev_name);
+                                Ok((vec![cap], Some(dev_name)))
+                            }
+                        } else {
+                            let cap = slots.captures.remove(pos);
+                            let dev_name = cap.device.clone();
+                            clear_device_error(&mut slots.last_errors, &dev_name);
+                            Ok((vec![cap], Some(dev_name)))
+                        }
+                    } else {
+                        Err("串口会话已切换，请按当前状态重试".into())
+                    }
+                } else if let Some(ref dev) = device {
+                    let removed = take_by_device(&mut slots.captures, dev);
+                    clear_device_error(&mut slots.last_errors, dev);
+                    Ok((removed, Some(dev.clone())))
+                } else {
+                    let removed = std::mem::take(&mut slots.captures);
+                    slots.last_errors.clear();
+                    Ok((removed, None))
+                };
+            (reaped, res)
         };
-        drop(old);
+        detach_all(reaped);
+        let (removed, closed_device) = result?;
+        drop(removed);
+        match closed_device {
+            Some(dev) => {
+                if let Err(err) = self.inner.db.mark_port_closed(&dev) {
+                    warn!(device = %dev, "更新串口关闭状态失败: {err:#}");
+                }
+            }
+            None => {
+                if let Err(err) = self.inner.db.mark_all_ports_closed() {
+                    warn!("更新全部串口关闭状态失败: {err:#}");
+                }
+            }
+        }
         Ok(())
     }
 
+    /// 进程退出时关闭全部活跃串口，但保留数据库中各串口的打开状态以便下次自动恢复。
+    pub fn shutdown(&self) {
+        let _op = self
+            .inner
+            .op_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (reaped, removed) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let removed = std::mem::take(&mut slots.captures);
+            (reaped, removed)
+        };
+        detach_all(reaped);
+        drop(removed);
+    }
+
+    #[allow(dead_code)]
     pub fn write(&self, data: &[u8], source: &str) -> Result<usize, String> {
-        self.write_if_current(data, source, None)
+        self.write_target(data, source, None, None)
     }
 
     pub fn write_if_current(
@@ -244,21 +345,31 @@ impl App {
         source: &str,
         expected: Option<i64>,
     ) -> Result<usize, String> {
+        self.write_target(data, source, expected, None)
+    }
+
+    pub fn write_target(
+        &self,
+        data: &[u8],
+        source: &str,
+        expected: Option<i64>,
+        device: Option<&str>,
+    ) -> Result<usize, String> {
         if data.is_empty() {
             return Ok(0);
         }
         if data.len() > MAX_WRITE {
             return Err("单次发送超过 1MB".into());
         }
+        let device = device
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(crate::ports::normalize_device);
         let (reaped, result) = {
             let mut slots = self.slots();
             let reaped = self.reap(&mut slots);
-            let res = match slots.capture.as_ref().filter(|capture| capture.running()) {
-                None => Err("串口未打开".into()),
-                Some(capture) if expected.is_some_and(|id| id != capture.session_id) => {
-                    Err("串口会话已切换，数据未发送".into())
-                }
-                Some(capture) => {
+            let res = select_write_target(&slots.captures, expected, device.as_deref()).and_then(
+                |capture| {
                     let req = WriteReq {
                         data: data.to_vec(),
                         source: clip_source(source),
@@ -271,104 +382,136 @@ impl App {
                         Err(TrySendError::Full(_)) => Err("发送队列已满，稍后再试".into()),
                         Err(TrySendError::Disconnected(_)) => Err("串口线程已退出".into()),
                     }
-                }
-            };
+                },
+            );
             (reaped, res)
         };
-        if let Some(capture) = reaped {
-            capture.detach_db();
-        }
+        detach_all(reaped);
         result
     }
 
     pub fn status(&self) -> anyhow::Result<Status> {
-        let (reaped, active, error) = {
-            let mut slots = self.slots();
-            let reaped = self.reap(&mut slots);
-            let active = slots
-                .capture
-                .as_ref()
-                .filter(|capture| capture.running())
-                .map(|capture| (capture.session_id, Arc::clone(&capture.stats)));
-            (reaped, active, slots.last_error.clone())
-        };
-        if let Some(capture) = reaped {
-            capture.detach_db();
-        }
+        let (sessions, errors) = self.snapshot_active_and_errors()?;
         let latest_id = self.inner.db.latest_id()?;
-        let Some((session_id, stats)) = active else {
-            return Ok(Status {
-                active: false,
-                error,
-                session: None,
-                rx_bytes: 0,
-                tx_bytes: 0,
-                last_rx_wall_ns: None,
-                latest_id,
-            });
-        };
-        let session = self.inner.db.session(session_id)?;
-        let (rx_bytes, tx_bytes, last_rx_wall_ns) = stats.snapshot();
+        let error = errors.last().map(|(_, message)| message.clone());
+        let primary = sessions.last().cloned();
         Ok(Status {
-            active: session.is_some(),
+            active: !sessions.is_empty(),
             error,
-            session,
-            rx_bytes,
-            tx_bytes,
-            last_rx_wall_ns,
+            errors,
+            rx_bytes: primary.as_ref().map_or(0, |s| s.rx_bytes),
+            tx_bytes: primary.as_ref().map_or(0, |s| s.tx_bytes),
+            last_rx_wall_ns: primary.as_ref().and_then(|s| s.last_rx_wall_ns),
+            session: primary.map(|s| s.session),
+            sessions,
             latest_id,
         })
     }
 
-    pub fn active_device(&self) -> Option<String> {
-        let (reaped, device) = {
-            let mut slots = self.slots();
-            let reaped = self.reap(&mut slots);
-            let device = slots
-                .capture
-                .as_ref()
-                .filter(|capture| capture.running())
-                .map(|capture| capture.device.clone());
-            (reaped, device)
-        };
-        if let Some(capture) = reaped {
-            capture.detach_db();
-        }
-        device
+    pub(in crate::app) fn snapshot_active_sessions(&self) -> anyhow::Result<Vec<ActiveSession>> {
+        Ok(self.snapshot_active_and_errors()?.0)
     }
 
-    pub(in crate::app) fn active_capture(&self) -> (Option<i64>, Option<Arc<Stats>>) {
+    fn snapshot_active_and_errors(
+        &self,
+    ) -> anyhow::Result<(Vec<ActiveSession>, Vec<(String, String)>)> {
+        let (reaped, active, errors) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let active: Vec<(i64, Arc<Stats>)> = slots
+                .captures
+                .iter()
+                .filter(|capture| capture.running())
+                .map(|capture| (capture.session_id, Arc::clone(&capture.stats)))
+                .collect();
+            (reaped, active, slots.last_errors.clone())
+        };
+        detach_all(reaped);
+        let mut sessions = Vec::with_capacity(active.len());
+        for (session_id, stats) in active {
+            if let Some(session) = self.inner.db.session(session_id)? {
+                let (rx_bytes, tx_bytes, last_rx_wall_ns) = stats.snapshot();
+                sessions.push(ActiveSession {
+                    session,
+                    rx_bytes,
+                    tx_bytes,
+                    last_rx_wall_ns,
+                });
+            }
+        }
+        Ok((sessions, errors))
+    }
+
+    pub fn active_devices(&self) -> Vec<String> {
+        let (reaped, devices) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let devices = slots
+                .captures
+                .iter()
+                .filter(|capture| capture.running())
+                .map(|capture| capture.device.clone())
+                .collect();
+            (reaped, devices)
+        };
+        detach_all(reaped);
+        devices
+    }
+
+    pub fn active_device(&self) -> Option<String> {
+        self.active_devices().pop()
+    }
+
+    pub(in crate::app) fn active_capture_for_device(
+        &self,
+        device: &str,
+    ) -> (Option<i64>, Option<Arc<Stats>>) {
         let (reaped, active) = {
             let mut slots = self.slots();
             let reaped = self.reap(&mut slots);
-            let active = match slots.capture.as_ref().filter(|capture| capture.running()) {
-                Some(capture) => (Some(capture.session_id), Some(Arc::clone(&capture.stats))),
-                None => (None, None),
-            };
+            let active = slots
+                .captures
+                .iter()
+                .rev()
+                .find(|capture| capture.running() && same_device(&capture.device, device))
+                .map(|capture| (Some(capture.session_id), Some(Arc::clone(&capture.stats))))
+                .unwrap_or((None, None));
             (reaped, active)
         };
-        if let Some(capture) = reaped {
-            capture.detach_db();
-        }
+        detach_all(reaped);
         active
     }
 
-    pub(in crate::app) fn reap(&self, slots: &mut Slots) -> Option<Capture> {
-        let finished = slots
-            .capture
-            .as_ref()
-            .is_some_and(|capture| !capture.running());
-        if !finished {
-            return None;
+    pub(in crate::app) fn active_capture_for_session(&self, session_id: i64) -> Option<Arc<Stats>> {
+        let (reaped, stats) = {
+            let mut slots = self.slots();
+            let reaped = self.reap(&mut slots);
+            let stats = slots
+                .captures
+                .iter()
+                .find(|capture| capture.running() && capture.session_id == session_id)
+                .map(|capture| Arc::clone(&capture.stats));
+            (reaped, stats)
+        };
+        detach_all(reaped);
+        stats
+    }
+
+    pub(in crate::app) fn reap(&self, slots: &mut Slots) -> Vec<Capture> {
+        let mut reaped = Vec::new();
+        let mut i = 0;
+        while i < slots.captures.len() {
+            if !slots.captures[i].running() {
+                let capture = slots.captures.remove(i);
+                if let Some(err) = capture.stats.error() {
+                    set_device_error(&mut slots.last_errors, &capture.device, err);
+                }
+                reaped.push(capture);
+            } else {
+                i += 1;
+            }
         }
-        if let Some(err) = slots
-            .capture
-            .as_ref()
-            .and_then(|capture| capture.stats.error())
-        {
-            slots.last_error = Some(err);
-        }
-        slots.capture.take()
+        reaped
     }
 
     pub(in crate::app) fn slots(&self) -> MutexGuard<'_, Slots> {
@@ -376,6 +519,68 @@ impl App {
             .slots
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn select_write_target<'a>(
+    captures: &'a [Capture],
+    expected: Option<i64>,
+    device: Option<&str>,
+) -> Result<&'a Capture, String> {
+    let running: Vec<&Capture> = captures.iter().filter(|c| c.running()).collect();
+    if let Some(id) = expected {
+        if running.is_empty() {
+            return Err("串口未打开".into());
+        }
+        let Some(capture) = running.into_iter().find(|c| c.session_id == id) else {
+            return Err("串口会话已切换，数据未发送".into());
+        };
+        if let Some(dev) = device {
+            if !same_device(&capture.device, dev) {
+                return Err("串口会话已切换，数据未发送".into());
+            }
+        }
+        return Ok(capture);
+    }
+    if let Some(dev) = device {
+        return running
+            .into_iter()
+            .rev()
+            .find(|c| same_device(&c.device, dev))
+            .ok_or_else(|| format!("串口未打开: {dev}"));
+    }
+    match running.as_slice() {
+        [] => Err("串口未打开".into()),
+        [single] => Ok(single),
+        _ => Err("当前打开了多个串口，请指定 device 或 session_id".into()),
+    }
+}
+
+fn take_by_device(captures: &mut Vec<Capture>, device: &str) -> Vec<Capture> {
+    let mut removed = Vec::new();
+    let mut i = 0;
+    while i < captures.len() {
+        if same_device(&captures[i].device, device) {
+            removed.push(captures.remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    removed
+}
+
+fn set_device_error(errors: &mut Vec<(String, String)>, device: &str, message: String) {
+    clear_device_error(errors, device);
+    errors.push((device.to_string(), message));
+}
+
+fn clear_device_error(errors: &mut Vec<(String, String)>, device: &str) {
+    errors.retain(|(existing, _)| !same_device(existing, device));
+}
+
+fn detach_all(reaped: Vec<Capture>) {
+    for capture in reaped {
+        capture.detach_db();
     }
 }
 
